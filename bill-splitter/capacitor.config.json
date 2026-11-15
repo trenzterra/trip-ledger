@@ -1,0 +1,8 @@
+{
+  "appId": "com.reuben.billsplitter",
+  "appName": "Bill Splitter",
+  "webDir": "www",
+  "plugins": {
+    "SystemBars": { "insetsHandling": "css", "initialViewportFitValueHint": "cover" }
+  }
+}

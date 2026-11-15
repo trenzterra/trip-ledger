@@ -1,0 +1,59 @@
+name: Build Bill Splitter APK
+
+on:
+  push:
+    branches: [bill-splitter]
+    paths: ['bill-splitter/**', '.github/workflows/build-bill-splitter.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bill-splitter
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: bill-splitter/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: gradle
+
+      - name: Install
+        run: npm ci
+
+      - name: Copy web app into Android project
+        run: npx cap sync android
+
+      - name: Build signed APK
+        working-directory: bill-splitter/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../BillSplitter.apk
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BillSplitter-apk
+          path: bill-splitter/BillSplitter.apk
+
+      - name: Publish as a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bill-splitter-build-${{ github.run_number }}
+          name: Bill Splitter build ${{ github.run_number }}
+          files: bill-splitter/BillSplitter.apk
+          target_commitish: ${{ github.sha }}
+          make_latest: false

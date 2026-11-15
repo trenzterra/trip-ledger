@@ -860,52 +860,53 @@ function parseReceipt(res, t) {
   if (amount != null) amount = ZERO_DEC.has(currency) ? Math.round(amount) : round2(amount);
   return { amount, how, currency, date: findDate(text, t), title: findMerchant(rows), category: guessCategory(text), text };
 }
-/* ---------- receipt reading with Claude (optional, your own API key) ---------- */
-const CLAUDE_MODELS = [['claude-haiku-5-5', 'Claude Haiku 5.5 — fastest, cheapest'], ['claude-sonnet-5-5', 'Claude Sonnet 5.5 — most accurate']];
-async function claudeCall(body, ms = 60000) {
-  const key = (S.settings.claudeKey || '').trim();
-  if (!key) throw new Error('Add your Claude API key in Settings');
-  const r = await fetchT('https://api.anthropic.com/v1/messages', ms, { method: 'POST', headers: {
-    'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }, body: JSON.stringify(body) });
+/* ---------- receipt reading with Google Gemini (optional, free API key) ---------- */
+const GEMINI_MODELS = [['gemini-flash-latest', 'Gemini Flash (latest) — most accurate'], ['gemini-flash-lite-latest', 'Gemini Flash-Lite (latest) — fastest, higher free limits']];
+async function geminiCall(model, body, ms = 60000) {
+  const key = (S.settings.geminiKey || '').trim();
+  if (!key) throw new Error('Add your Gemini API key in Settings');
+  const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, ms, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const msg = (j.error && j.error.message) || ('HTTP ' + r.status);
-    throw new Error(r.status === 401 ? 'API key was rejected — check it in Settings' : r.status === 429 ? 'Rate limited, try again in a moment' : msg);
+    if (r.status === 429) throw new Error('Gemini’s free limit is used up for now — try again later, or tap “Try on-device”');
+    if (/api key not valid|API_KEY_INVALID|permission/i.test(msg) || r.status === 401 || r.status === 403) throw new Error('API key was rejected — check it in Settings');
+    if (r.status === 404) throw new Error(`Model “${model}” isn’t available — pick another in Settings`);
+    throw new Error(msg);
   }
   return j;
 }
-async function claudeReceipt(file, t) {
-  const img = await compressImage(file, 1568, true);
+const geminiText = j => ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
+async function geminiReceipt(file, t) {
+  const img = await compressImage(file, 1600, true);
   const cats = S.settings.categories.map(c => c.id);
-  const tool = { name: 'record_receipt', description: 'Record the details read from the receipt photo.', input_schema: { type: 'object', properties: {
-    merchant: { type: 'string', description: 'Shop / business name as printed. If not in English, add an English name or transliteration in brackets.' },
-    total: { type: 'number', description: 'Final amount actually paid (after tax, service charge and discounts; ignore cash tendered and change).' },
-    currency: { type: 'string', description: 'ISO 4217 code of the total, e.g. JPY.' },
-    date: { type: 'string', description: 'Purchase date as YYYY-MM-DD, or empty string if not shown.' },
-    category: { type: 'string', enum: cats, description: 'Best matching category.' },
-    charged_home: { type: 'number', description: `Only if the slip shows the amount charged in ${t.home} (e.g. a card slip with currency conversion): that ${t.home} amount. Otherwise omit.` },
-    items: { type: 'array', description: 'Main line items, names in short English.', items: { type: 'object', properties: { name: { type: 'string' }, amount: { type: 'number' } }, required: ['name'] } },
-  }, required: ['total', 'currency'] } };
-  const j = await claudeCall({
-    model: S.settings.claudeModel || 'claude-haiku-5-5', max_tokens: 2000, tools: [tool], tool_choice: { type: 'auto' },
-    system: 'You read travel receipts for an expense tracker. Always answer by calling the record_receipt tool exactly once. Be precise with numbers; never guess a total that is not on the receipt.',
-    messages: [{ role: 'user', content: [
-      { type: 'image', source: { type: 'base64', media_type: img.type || 'image/jpeg', data: await blobToB64(img) } },
-      { type: 'text', text: `Receipt from a trip. Trip currency: ${t.currency}. Home currency: ${t.home}.${t.start ? ` Trip dates: ${t.start} to ${t.end || t.start}.` : ''} Categories: ${cats.map(id => `${id} (${catOf(id).name})`).join(', ')}.` },
-    ] }],
+  const schema = { type: 'OBJECT', properties: {
+    merchant: { type: 'STRING', description: 'Shop / business name as printed. If not in English, add an English name or transliteration in brackets.' },
+    total: { type: 'NUMBER', description: 'Final amount actually paid (after tax, service charge and discounts; ignore cash tendered and change).' },
+    currency: { type: 'STRING', description: 'ISO 4217 code of the total, e.g. JPY.' },
+    date: { type: 'STRING', description: 'Purchase date as YYYY-MM-DD, or empty string if not shown.' },
+    category: { type: 'STRING', enum: cats, description: 'Best matching category.' },
+    charged_home: { type: 'NUMBER', description: `Only if the slip shows the amount charged in ${t.home} (e.g. a card slip with currency conversion): that ${t.home} amount. Otherwise 0.` },
+    items: { type: 'ARRAY', description: 'Main line items, names in short English.', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, amount: { type: 'NUMBER' } }, required: ['name'] } },
+  }, required: ['merchant', 'total', 'currency', 'date', 'category'] };
+  const prompt = `Read this receipt from a trip for an expense tracker. Trip currency: ${t.currency}. Home currency: ${t.home}.${t.start ? ` Trip dates: ${t.start} to ${t.end || t.start}.` : ''} Categories: ${cats.map(id => `${id} (${catOf(id).name})`).join(', ')}. Be precise with numbers and never guess a total that isn't on the receipt.`;
+  const j = await geminiCall(S.settings.geminiModel || 'gemini-flash-latest', {
+    contents: [{ role: 'user', parts: [{ inline_data: { mime_type: img.type || 'image/jpeg', data: await blobToB64(img) } }, { text: prompt }] }],
+    generationConfig: { responseMimeType: 'application/json', responseSchema: schema },
   });
-  let d = (j.content || []).find(c => c.type === 'tool_use');
-  d = d ? d.input : (() => { const txt = (j.content || []).filter(c => c.type === 'text').map(c => c.text).join(''); const m = txt.match(/\{[\s\S]*\}/); try { return m ? JSON.parse(m[0]) : null; } catch { return null; } })();
-  if (!d) throw new Error('Claude didn’t return receipt details');
+  const txt = geminiText(j);
+  let d = null; try { d = JSON.parse(txt); } catch { const m = txt.match(/\{[\s\S]*\}/); try { d = m ? JSON.parse(m[0]) : null; } catch {} }
+  if (!d) throw new Error((j.promptFeedback && j.promptFeedback.blockReason) ? 'Gemini declined to read this image' : 'Gemini didn’t return receipt details');
   const cur = String(d.currency || t.currency).toUpperCase().trim();
   const items = Array.isArray(d.items) ? d.items.filter(i => i && i.name) : [];
   const amount = +d.total > 0 ? (ZERO_DEC.has(cur) ? Math.round(+d.total) : round2(+d.total)) : null;
   return {
-    amount, how: 'claude', currency: cur, date: /^\d{4}-\d{2}-\d{2}$/.test(d.date || '') ? d.date : null,
+    amount, how: 'gemini', currency: cur, date: /^\d{4}-\d{2}-\d{2}$/.test(d.date || '') ? d.date : null,
     title: (d.merchant || '').trim().slice(0, 60) || null, category: cats.includes(d.category) ? d.category : null,
     chargedHome: +d.charged_home > 0 ? round2(+d.charged_home) : null,
     items: items.map(i => i.name + (+i.amount > 0 ? ' ' + fmt(+i.amount, cur) : '')).join(', '),
-    text: [d.merchant, d.date, ...items.map(i => `${i.name}  ${i.amount ?? ''}`), `TOTAL ${d.total} ${cur}`, d.charged_home ? `Charged ${d.charged_home} ${t.home}` : ''].filter(Boolean).join('\n'),
+    text: [d.merchant, d.date, ...items.map(i => `${i.name}  ${i.amount ?? ''}`), `TOTAL ${d.total} ${cur}`, +d.charged_home > 0 ? `Charged ${d.charged_home} ${t.home}` : ''].filter(Boolean).join('\n'),
   };
 }
 async function openReceipt(blob, name) {
@@ -1069,11 +1070,11 @@ function expenseSheet(t, exp) {
   // scan a receipt: attach it, read it on-device, fill in the form
   const scanMsg = html => { $('#scanMsg', el).innerHTML = html ? `<div class="card" style="padding:10px 12px;margin:-6px 0 14px;font-size:13.5px">${html}</div>` : ''; };
   let lastScan = null;
-  const engine = () => S.settings.ocrEngine === 'claude' && (S.settings.claudeKey || '').trim() ? 'claude' : 'device';
+  const engine = () => S.settings.ocrEngine === 'gemini' && (S.settings.geminiKey || '').trim() ? 'gemini' : 'device';
   const readWith = async (file, eng) => {
-    scanMsg(eng === 'claude' ? '⏳ Asking Claude to read the receipt…' : '⏳ Reading receipt…');
+    scanMsg(eng === 'gemini' ? '⏳ Asking Gemini to read the receipt…' : '⏳ Reading receipt…');
     let r;
-    try { r = eng === 'claude' ? await claudeReceipt(file, t) : parseReceipt(await runOCR(file, t), t); }
+    try { r = eng === 'gemini' ? await geminiReceipt(file, t) : parseReceipt(await runOCR(file, t), t); }
     catch (e) { scanMsg(`Receipt attached, but it couldn’t be read: ${esc(e && e.message || e)}${otherLink(eng)}`); bindOther(eng); return; }
     const got = [];
     if (r.currency !== f.currency && (r.currency === t.home || r.currency === t.currency)) { f.currency = r.currency; drawCur(); got.push(r.currency); }
@@ -1085,17 +1086,17 @@ function expenseSheet(t, exp) {
     if (r.items && (!$('#en', el).value.trim() || lastScan.filledNotes === $('#en', el).value)) { $('#en', el).value = r.items; lastScan.filledNotes = r.items; got.push('items'); }
     drawAdv(); drawConvLine(); drawSplit();
     const note = r.how === 'largest' ? ' Couldn’t spot a “total” line, so I used the largest amount.' : '';
-    scanMsg((got.length ? `✓ ${eng === 'claude' ? 'Claude filled' : 'Filled'} ${got.join(', ')}. Please check before saving.${note}` : 'Couldn’t find details on this receipt — it’s attached, fill in the rest manually.')
+    scanMsg((got.length ? `✓ ${eng === 'gemini' ? 'Gemini filled' : 'Filled'} ${got.join(', ')}. Please check before saving.${note}` : 'Couldn’t find details on this receipt — it’s attached, fill in the rest manually.')
       + ` <a href="#" id="ocrText" style="color:var(--accent);font-weight:600;text-decoration:none">Show text</a>${otherLink(eng)}<pre id="ocrPre" style="display:none;white-space:pre-wrap;font-size:12px;max-height:200px;overflow:auto;margin:8px 0 0">${esc(r.text)}</pre>`);
     $('#ocrText', el).onclick = ev => { ev.preventDefault(); const p = $('#ocrPre', el); p.style.display = p.style.display === 'none' ? 'block' : 'none'; };
     bindOther(eng);
   };
   const otherLink = eng => {
-    const other = eng === 'claude' ? 'device' : 'claude';
-    if (other === 'claude' && !(S.settings.claudeKey || '').trim()) return '';
-    return ` · <a href="#" id="otherEng" style="color:var(--accent);font-weight:600;text-decoration:none">${other === 'claude' ? 'Try with Claude' : 'Try on-device'}</a>`;
+    const other = eng === 'gemini' ? 'device' : 'gemini';
+    if (other === 'gemini' && !(S.settings.geminiKey || '').trim()) return '';
+    return ` · <a href="#" id="otherEng" style="color:var(--accent);font-weight:600;text-decoration:none">${other === 'gemini' ? 'Try with Gemini' : 'Try on-device'}</a>`;
   };
-  const bindOther = eng => { const a = $('#otherEng', el); if (a) a.onclick = ev => { ev.preventDefault(); readWith(lastScan.file, eng === 'claude' ? 'device' : 'claude'); }; };
+  const bindOther = eng => { const a = $('#otherEng', el); if (a) a.onclick = ev => { ev.preventDefault(); readWith(lastScan.file, eng === 'gemini' ? 'device' : 'gemini'); }; };
   const doScan = async camera => {
     const files = await pickFiles({ camera, imagesOnly: true, single: true });
     if (!files.length) return;
@@ -1202,7 +1203,7 @@ async function backup() {
   const recs = await db.all('receipts');
   const receipts = [];
   for (const r of recs) receipts.push({ id: r.id, expenseId: r.expenseId, type: r.blob.type, data: await blobToB64(r.blob) });
-  const json = JSON.stringify({ app: 'trip-ledger', version: 1, exportedAt: new Date().toISOString(), settings: { ...S.settings, claudeKey: undefined }, trips: S.trips, expenses: S.expenses, receipts });
+  const json = JSON.stringify({ app: 'trip-ledger', version: 1, exportedAt: new Date().toISOString(), settings: { ...S.settings, geminiKey: undefined }, trips: S.trips, expenses: S.expenses, receipts });
   await shareBlob(new Blob([json], { type: 'application/json' }), `trip-ledger-backup-${today()}.json`);
 }
 async function restore() {
@@ -1215,7 +1216,7 @@ async function restore() {
   for (const t of data.trips) await db.put('trips', t);
   for (const e of data.expenses) await db.put('expenses', e);
   for (const r of data.receipts) await db.put('receipts', { id: r.id, expenseId: r.expenseId, blob: b64ToBlob(r.data, r.type) });
-  S.settings = { ...S.settings, ...data.settings, claudeKey: S.settings.claudeKey }; await saveSettings();
+  S.settings = { ...S.settings, ...data.settings, geminiKey: S.settings.geminiKey }; await saveSettings();
   S.trips = data.trips; S.expenses = data.expenses;
   toast('Backup restored'); rerender();
 }
@@ -1232,14 +1233,14 @@ async function renderSettings() {
       <div class="card" style="padding:14px"><div id="cats"></div><button class="btn ghost sm" id="addCat">＋ Add category</button></div>
       <div class="sec">Receipt reading</div>
       <div class="card" style="padding:14px">
-        <div class="seg" id="engSeg" style="display:flex;margin-bottom:10px"><button data-e="device" style="flex:1">On-device (free)</button><button data-e="claude" style="flex:1">Claude</button></div>
+        <div class="seg" id="engSeg" style="display:flex;margin-bottom:10px"><button data-e="device" style="flex:1">On-device</button><button data-e="gemini" style="flex:1">Gemini</button></div>
         <p class="hint" id="engHint" style="margin:0 2px 12px"></p>
-        <div id="claudeBox">
-          <label class="flabel">Claude API key</label>
-          <div class="row2"><input class="inp" id="ck" type="password" autocomplete="off" placeholder="sk-ant-…" value="${esc(S.settings.claudeKey || '')}"><button class="btn ghost" id="ckTest" style="flex:none">Test</button></div>
+        <div id="gemBox">
+          <label class="flabel">Gemini API key</label>
+          <div class="row2"><input class="inp" id="gk" type="password" autocomplete="off" placeholder="AIza…" value="${esc(S.settings.geminiKey || '')}"><button class="btn ghost" id="gkTest" style="flex:none">Test</button></div>
           <label class="flabel" style="margin-top:12px">Model</label>
-          <select class="inp" id="cm">${CLAUDE_MODELS.map(([id, n]) => `<option value="${id}" ${(S.settings.claudeModel || 'claude-haiku-5-5') === id ? 'selected' : ''}>${n}</option>`).join('')}</select>
-          <p class="hint">Get a key at platform.claude.com (API keys). Usage is billed to that account — Haiku costs well under one cent per receipt; a monthly spend limit there is a good idea. The receipt photo is sent to Anthropic to be read. The key stays on this phone and isn’t included in backups.</p>
+          <select class="inp" id="gm">${GEMINI_MODELS.map(([id, n]) => `<option value="${id}" ${(S.settings.geminiModel || 'gemini-flash-latest') === id ? 'selected' : ''}>${n}</option>`).join('')}</select>
+          <p class="hint">Get a free key at aistudio.google.com (Get API key) — no card needed. The free tier has daily limits, and Google may use what you send on the free tier (your receipt photos) to improve its products. The key stays on this phone and isn’t included in backups.</p>
         </div>
       </div>
       <div class="sec">Your data</div>
@@ -1261,22 +1262,22 @@ async function renderSettings() {
   $('#addCat').onclick = async () => { S.settings.categories.push({ id: uid(), name: 'New category', icon: '🏷️', color: '#14b8a6' }); await saveSettings(); drawCats(); const ins = $$('#cats .n'); ins[ins.length - 1].select(); };
   $('#bk').onclick = backup; $('#rs').onclick = restore;
   const drawEng = () => {
-    const e = S.settings.ocrEngine === 'claude' ? 'claude' : 'device';
+    const e = S.settings.ocrEngine === 'gemini' ? 'gemini' : 'device';
     $$('#engSeg button').forEach(b => b.classList.toggle('on', b.dataset.e === e));
-    $('#engHint').textContent = e === 'claude' ? 'Scans are read by Claude: better with crumpled, handwritten or foreign-language receipts, translates item names, and spots card charges in your home currency. Needs internet. “Try on-device” is still offered after each scan.'
-      : 'Scans are read on the phone with Google ML Kit: free, offline and private. If you add a Claude key, you can tap “Try with Claude” after a scan.';
+    $('#engHint').textContent = e === 'gemini' ? 'Scans are read by Gemini: better with crumpled, handwritten or foreign-language receipts, translates item names, and spots card charges in your home currency. Needs internet. “Try on-device” is still offered after each scan.'
+      : 'Scans are read on the phone: free, offline and private. If you add a Gemini key, you can tap “Try with Gemini” after a scan.';
   };
   drawEng();
   $$('#engSeg button').forEach(b => b.onclick = async () => {
-    if (b.dataset.e === 'claude' && !$('#ck').value.trim()) { toast('Add your Claude API key first'); $('#ck').focus(); }
+    if (b.dataset.e === 'gemini' && !$('#gk').value.trim()) { toast('Add your Gemini API key first'); $('#gk').focus(); }
     S.settings.ocrEngine = b.dataset.e; await saveSettings(); drawEng();
   });
-  $('#ck').onchange = async () => { S.settings.claudeKey = $('#ck').value.trim(); await saveSettings(); toast(S.settings.claudeKey ? 'Key saved' : 'Key removed'); };
-  $('#cm').onchange = async () => { S.settings.claudeModel = $('#cm').value; await saveSettings(); toast('Saved'); };
-  $('#ckTest').onclick = async () => {
-    S.settings.claudeKey = $('#ck').value.trim(); await saveSettings();
-    const b = $('#ckTest'); b.disabled = true; b.textContent = '…';
-    try { await claudeCall({ model: S.settings.claudeModel || 'claude-haiku-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'Reply with OK.' }] }, 20000); toast('✓ Key works'); }
+  $('#gk').onchange = async () => { S.settings.geminiKey = $('#gk').value.trim(); await saveSettings(); toast(S.settings.geminiKey ? 'Key saved' : 'Key removed'); };
+  $('#gm').onchange = async () => { S.settings.geminiModel = $('#gm').value; await saveSettings(); toast('Saved'); };
+  $('#gkTest').onclick = async () => {
+    S.settings.geminiKey = $('#gk').value.trim(); await saveSettings();
+    const b = $('#gkTest'); b.disabled = true; b.textContent = '…';
+    try { await geminiCall(S.settings.geminiModel || 'gemini-flash-latest', { contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }] }, 20000); toast('✓ Key works'); }
     catch (e) { toast('✗ ' + (e.message || e)); }
     b.disabled = false; b.textContent = 'Test';
   };
@@ -1290,6 +1291,9 @@ async function renderSettings() {
     const [trips, expenses, settings] = await Promise.all([db.all('trips'), db.all('expenses'), db.get('kv', 'settings')]);
     S.trips = trips; S.expenses = expenses;
     if (settings) S.settings = { ...S.settings, ...settings };
+    if ('claudeKey' in S.settings || 'claudeModel' in S.settings || S.settings.ocrEngine === 'claude') {
+      delete S.settings.claudeKey; delete S.settings.claudeModel; if (S.settings.ocrEngine === 'claude') S.settings.ocrEngine = 'device'; await saveSettings();
+    }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     if (history.state && history.state.lvl) history.replaceState(null, '');
     render();

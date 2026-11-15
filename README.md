@@ -5,6 +5,7 @@ A personal, offline trip expense tracker for Android, like Splitwise but private
 - Trips with dates, a trip currency + home currency and an optional budget
 - Exchange rates at three levels: a trip default, per day (with one-tap historical rates), or per expense; plus an optional "actually charged" amount
 - Scan a receipt: on-device text recognition (Google ML Kit, works offline; Latin, Japanese, Chinese, Korean) fills in the amount, date, shop name, category and currency
+- Optional: read receipts with Claude using your own Anthropic API key (Settings ▸ Receipt reading). Better on messy or foreign receipts, translates items, and picks up card charges in your home currency
 - Expenses by category (Food, Transport, Hotel, Flights, Shopping, Activities, Groceries, Other; editable in Settings)
 - Receipt photos (camera or gallery) and PDF receipts attached to each expense
 - Optional travel buddies: paid-by, equal or exact splits, net balances, suggested settle-ups, recorded payments

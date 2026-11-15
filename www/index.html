@@ -267,10 +267,37 @@ async function deleteTrip(t) {
 }
 
 /* ---------- money maths ---------- */
+function dayRate(t, date) { const d = t.dayRates && +t.dayRates[date]; return d > 0 ? d : 0; }
+function rateFor(e, t, date = e.date) {
+  if (e.currency === t.home) return 1;
+  if (+e.rate > 0) return +e.rate;
+  return dayRate(t, date) || t.rate || 0;
+}
+function rateSource(e, t, date = e.date) {
+  if (e.currency === t.home) return '';
+  if (+e.rate > 0) return 'this expense';
+  if (dayRate(t, date)) return 'rate for ' + fmtDay(date);
+  return 'trip rate';
+}
 function homeAmt(e, t) {
   if (e.homeAmount != null && e.homeAmount !== '' && isFinite(e.homeAmount)) return round2(+e.homeAmount);
   if (e.currency === t.home) return round2(e.amount);
-  return round2(e.amount * (t.rate || 0));
+  return round2(e.amount * rateFor(e, t));
+}
+const fetchT = (url, ms = 7000) => { const c = new AbortController(); const id = setTimeout(() => c.abort(), ms); return fetch(url, { signal: c.signal }).finally(() => clearTimeout(id)); };
+// Free daily rates (fawazahmed0 currency-api); historical by date, falls back a few days and then to latest.
+async function fetchRate(from, to, date) {
+  const f = from.toLowerCase(), tt = to.toLowerCase();
+  const tags = [];
+  if (date && date <= today()) { const d = parseD(date); for (let i = 0; i < 4; i++) { tags.push(isoDate(d)); d.setDate(d.getDate() - 1); } }
+  tags.push('latest');
+  for (const tag of tags) {
+    for (const url of [`https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@${tag}/v1/currencies/${f}.min.json`, `https://${tag}.currency-api.pages.dev/v1/currencies/${f}.min.json`]) {
+      try { const r = await fetchT(url); if (!r.ok) continue; const j = await r.json(); const v = j[f] && j[f][tt]; if (v > 0) return { rate: +(+v).toPrecision(6), date: j.date || tag }; } catch {}
+    }
+  }
+  try { const r = await fetchT('https://open.er-api.com/v6/latest/' + from); const j = await r.json(); const v = j.rates && j.rates[to]; if (v > 0) return { rate: +(+v).toPrecision(6), date: today() }; } catch {}
+  throw new Error('no rate');
 }
 function shares(e, t) { // memberId -> home-currency share
   const total = homeAmt(e, t), out = {};
@@ -420,7 +447,7 @@ function renderTrip(t) {
   const days = t.start && t.end ? Math.round((parseD(t.end) - parseD(t.start)) / 864e5) + 1 : 0;
   $('#app').innerHTML = `
     <div class="hdr"><button class="ibtn" id="back" aria-label="Back">←</button>
-      <div class="t"><h1>${esc(t.emoji || '🧳')} ${esc(t.name)}</h1><small>${esc(fmtRange(t.start, t.end) || 'No dates')}${t.currency !== t.home ? ` · 1 ${t.currency} = ${t.rate} ${t.home}` : ''}</small></div>
+      <div class="t"><h1>${esc(t.emoji || '🧳')} ${esc(t.name)}</h1><small>${esc(fmtRange(t.start, t.end) || 'No dates')}${t.currency !== t.home ? ` · 1 ${t.currency} = ${t.rate} ${t.home}${t.dayRates && Object.values(t.dayRates).some(v => +v > 0) ? ' + daily rates' : ''}` : ''}</small></div>
       <button class="ibtn" id="more" aria-label="More">⋯</button></div>
     <div class="wrap">
       <div class="card hero">
@@ -444,6 +471,7 @@ function renderTrip(t) {
   $('#back').onclick = goBack;
   $('#more').onclick = () => menu([
     { icon: '✏️', label: 'Edit trip', run: () => tripSheet(t) },
+    ...(t.currency !== t.home ? [{ icon: '💱', label: 'Exchange rates by day', run: () => ratesSheet(t) }] : []),
     ...(multi ? [{ icon: '🤝', label: 'Record a payment', run: () => paymentSheet(t) }] : []),
     { icon: '📄', label: 'Export CSV', run: () => exportCSV(t) },
     { icon: '🗑️', label: 'Delete trip', danger: true, run: async () => {
@@ -561,7 +589,7 @@ function tripSheet(trip) {
     <datalist id="curlist">${CURRENCIES.map(c => `<option value="${c}">`).join('')}</datalist>
     <div class="field" id="rateBox"><label id="rl"></label>
       <div class="row2"><input class="inp" id="tr" inputmode="decimal" value="${f.rate}"><button class="btn ghost" id="fetchRate" style="flex:none">Get live rate</button></div>
-      <p class="hint">You can edit this any time — all amounts update. For exact card charges, enter the charged amount on each expense.</p></div>
+      <p class="hint">Default rate for the trip. You can also set rates per day (trip menu ⋯ ▸ Exchange rates by day) or on individual expenses.</p></div>
     <div class="field"><label>Budget (optional, in <span id="bh">${esc(f.home)}</span>)</label><input class="inp" id="tb" inputmode="decimal" value="${esc(f.budget)}" placeholder="No budget"></div>
     <div class="field"><label>People on this trip</label><div id="mems"></div>
       <button class="btn ghost sm" id="addMem">＋ Add person</button>
@@ -593,10 +621,8 @@ function tripSheet(trip) {
     const c = $('#tc', el).value.toUpperCase().trim(), h = $('#th', el).value.toUpperCase().trim();
     const b = $('#fetchRate', el); b.disabled = true; b.textContent = '…';
     try {
-      const r = await fetch('https://open.er-api.com/v6/latest/' + encodeURIComponent(c));
-      const j = await r.json(); const v = j && j.rates && j.rates[h];
-      if (!v) throw new Error('no rate');
-      $('#tr', el).value = +v.toPrecision(5); toast(`1 ${c} = ${+v.toPrecision(5)} ${h}`);
+      const r = await fetchRate(c, h, null);
+      $('#tr', el).value = r.rate; toast(`1 ${c} = ${r.rate} ${h} (${r.date})`);
     } catch { toast('Couldn’t fetch a rate — enter it manually'); }
     b.disabled = false; b.textContent = 'Get live rate';
   };
@@ -613,7 +639,13 @@ function tripSheet(trip) {
     const b = $('#tb', el).value.trim(); f.budget = b ? num(b) : '';
     if (b && !(f.budget > 0)) return toast('Budget should be a number');
     f.members = f.members.map((m, i) => ({ ...m, name: m.name.trim() || (i ? 'Person ' + (i + 1) : 'Me') }));
-    if (!isNew) for (const e of expensesOf(f.id)) if (e.currency !== f.home && e.currency !== f.currency) { e.currency = f.currency; await saveExpense(e); }
+    if (!isNew && (trip.currency !== f.currency || trip.home !== f.home)) {
+      f.dayRates = {};
+      for (const e of expensesOf(f.id)) {
+        if (e.currency === trip.home) e.currency = f.home; else e.currency = f.currency;
+        delete e.rate; await saveExpense(e);
+      }
+    }
     await saveTrip(f);
     await closeSheetAndWait();
     if (isNew) { S.tab = 'list'; S.cat = null; S.q = ''; go('#/trip/' + f.id); } else rerender();
@@ -622,27 +654,211 @@ function tripSheet(trip) {
   if (isNew) setTimeout(() => $('#tn', el).focus(), 300);
 }
 
+/* ---------- exchange rates by day ---------- */
+function ratesSheet(t) {
+  const set = new Set();
+  if (t.start && t.end && t.end >= t.start) {
+    const n = Math.round((parseD(t.end) - parseD(t.start)) / 864e5) + 1;
+    if (n <= 90) for (let d = parseD(t.start); d <= parseD(t.end); d.setDate(d.getDate() + 1)) set.add(isoDate(d));
+  }
+  expensesOf(t.id).forEach(e => { if (e.currency !== t.home) set.add(e.date); });
+  Object.keys(t.dayRates || {}).forEach(d => set.add(d));
+  const days = [...set].sort();
+  const dr = { ...(t.dayRates || {}) };
+  const el = openSheet(`
+    <h2><span>Exchange rates</span></h2>
+    <p class="hint" style="margin:-8px 4px 14px">1 ${t.currency} = ? ${t.home}. Days left blank use the trip rate. A rate set on an individual expense, or an “actually charged” amount, always wins.</p>
+    <div class="field"><label>Trip rate (default)</label><input class="inp" id="rd" inputmode="decimal" value="${t.rate}"></div>
+    <div class="field"><label style="display:flex;justify-content:space-between;align-items:center">By day <button class="btn ghost sm" id="fetchAll">Get rates for each day</button></label>
+      <div class="card" id="dayList">${days.length ? days.map(d => `<div class="kv" style="align-items:center"><span>${fmtDay(d)}</span><input class="inp" style="width:130px;text-align:right;min-height:40px;padding:8px 10px" inputmode="decimal" data-d="${d}" placeholder="${t.rate}" value="${dr[d] || ''}"></div>`).join('') : '<div class="kv"><span>Add trip dates or expenses to set daily rates.</span></div>'}</div>
+      <p class="hint" id="fetchMsg">Fetched rates are daily reference rates — your card or money changer may differ slightly. Future dates use today’s rate.</p></div>
+    <div class="actions"><button class="btn ghost" id="cancel">Cancel</button><button class="btn" id="save">Save</button></div>`);
+  $('#cancel', el).onclick = () => closeSheet();
+  $('#fetchAll', el).onclick = async () => {
+    const b = $('#fetchAll', el); b.disabled = true; let ok = 0, fail = 0;
+    const inputs = $$('[data-d]', el);
+    for (const [i, inp] of inputs.entries()) {
+      $('#fetchMsg', el).textContent = `Fetching ${i + 1} of ${inputs.length}…`;
+      try { const r = await fetchRate(t.currency, t.home, inp.dataset.d); inp.value = r.rate; ok++; } catch { fail++; }
+    }
+    $('#fetchMsg', el).textContent = fail ? `Got ${ok} rate(s); ${fail} failed — check your connection or type them in.` : `Got ${ok} rate(s). Review and tap Save.`;
+    b.disabled = false;
+  };
+  $('#save', el).onclick = async () => {
+    const r = num($('#rd', el).value); if (!(r > 0)) return toast('Enter a trip rate');
+    const out = {};
+    for (const inp of $$('[data-d]', el)) { const v = inp.value.trim(); if (v === '') continue; const n = num(v); if (!(n > 0)) return toast(`Check the rate for ${fmtDay(inp.dataset.d)}`); out[inp.dataset.d] = n; }
+    t.rate = r; t.dayRates = out; await saveTrip(t);
+    await closeSheetAndWait(); rerender(); toast('Rates saved');
+  };
+}
+
 /* ---------- receipts ---------- */
-async function compressImage(file) {
+async function compressImage(file, max = 1800, force = false) {
   if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
   try {
     const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const max = 1800, s = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
     const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
     c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
     const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
-    return blob && blob.size < file.size ? blob : file;
+    return blob && (force || blob.size < file.size) ? blob : file;
   } catch { return file; }
 }
-function pickFiles({ camera = false } = {}) {
+function pickFiles({ camera = false, imagesOnly = false, single = false } = {}) {
   return new Promise(res => {
     const i = document.createElement('input');
-    i.type = 'file'; i.accept = camera ? 'image/*' : 'image/*,application/pdf'; i.multiple = !camera;
+    i.type = 'file'; i.accept = camera || imagesOnly ? 'image/*' : 'image/*,application/pdf'; i.multiple = !camera && !single;
     if (camera) i.setAttribute('capture', 'environment');
     i.style.display = 'none'; document.body.appendChild(i);
     i.onchange = () => { res([...i.files]); i.remove(); };
     i.click();
   });
+}
+/* ---------- receipt reading (on-device OCR + parsing) ---------- */
+const ZERO_DEC = new Set(['JPY', 'KRW', 'VND', 'IDR', 'CLP', 'ISK', 'UGX', 'PYG']);
+const CUR_MARKS = { JPY: ['¥', '￥', '円'], CNY: ['¥', '￥', '元', 'rmb'], KRW: ['₩', '원'], THB: ['฿', 'บาท'], VND: ['₫', 'vnđ'], IDR: ['rp'], MYR: ['rm'],
+  EUR: ['€'], GBP: ['£'], USD: ['us$'], TWD: ['nt$'], HKD: ['hk$'], PHP: ['₱'], INR: ['₹'], SGD: ['s$'], AUD: ['a$'], NZD: ['nz$'], CAD: ['c$'] };
+function ocrScript(t) {
+  const c = t.currency;
+  if (c === 'JPY') return 'JAPANESE';
+  if (c === 'KRW') return 'KOREAN';
+  if (['CNY', 'TWD', 'HKD', 'MOP'].includes(c)) return 'CHINESE';
+  return 'LATIN';
+}
+async function runOCR(file, t) {
+  if (window.__testOCR) return window.__testOCR(file);
+  if (!isNative) throw new Error('Receipt reading works in the Android app');
+  const img = await compressImage(file, 2400, true);
+  const FS = plug('Filesystem'), name = 'ocr-' + uid() + '.jpg';
+  const w = await FS.writeFile({ path: name, data: await blobToB64(img), directory: 'CACHE' });
+  try { return await plug('TextRecognition').processImage({ path: w.uri, script: ocrScript(t) }); }
+  finally { FS.deleteFile({ path: name, directory: 'CACHE' }).catch(() => {}); }
+}
+// Turn OCR output into visual rows (left-to-right text on the same line), top to bottom.
+function ocrRows(res) {
+  const lines = [];
+  for (const b of res.blocks || []) for (const l of b.lines || []) if (l.boundingBox) lines.push(l);
+  if (!lines.length) return String(res.text || '').split(/\n+/).map(x => x.trim()).filter(Boolean);
+  const items = lines.map(l => { const bb = l.boundingBox; return { text: l.text, l: bb.left, cy: (bb.top + bb.bottom) / 2, h: Math.max(1, bb.bottom - bb.top) }; }).sort((a, b) => a.cy - b.cy);
+  const rows = [];
+  for (const it of items) {
+    const r = rows[rows.length - 1];
+    if (r && Math.abs(it.cy - r.cy) < Math.min(it.h, r.h) * 0.6) { r.items.push(it); r.cy = (r.cy * (r.items.length - 1) + it.cy) / r.items.length; }
+    else rows.push({ cy: it.cy, h: it.h, items: [it] });
+  }
+  return rows.map(r => r.items.sort((a, b) => a.l - b.l).map(x => x.text).join('  '));
+}
+function parseMoney(tok, cur) {
+  let s = tok.replace(/[\s'’]/g, '');
+  if (!/\d/.test(s)) return NaN;
+  const zero = ZERO_DEC.has(cur);
+  const m = s.match(/[.,](\d+)$/);
+  if (m && (m[1].length === 1 || m[1].length === 2) && !(zero && /^\d{1,3}([.,]\d{3})+$/.test(s))) {
+    const dec = s.slice(-m[1].length - 1, -m[1].length);
+    s = s.slice(0, -m[1].length - 1).replace(/[.,]/g, '') + '.' + m[1];
+    if (zero && dec) return Math.round(parseFloat(s));
+  } else s = s.replace(/[.,]/g, '');
+  return parseFloat(s);
+}
+const MONEY_RE = /(?<![\d:/\-])(?:[-–]\s*)?\d{1,3}(?:[,.\s’']\d{3})+(?:[.,]\d{1,2})?(?![\d:/])|(?<![\d:/\-.,])\d+(?:[.,]\d{1,2})?(?![\d:/%])/g;
+function moneyIn(row, cur) {
+  const out = [];
+  for (const m of row.matchAll(MONEY_RE)) {
+    const raw = m[0]; if (/^[-–]/.test(raw)) continue;
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length > 9) continue;
+    const v = parseMoney(raw, cur);
+    if (isFinite(v) && v > 0) out.push({ v, idx: m.index, dec: /[.,]\d{1,2}$/.test(raw.trim()), sep: /[.,\s’']\d{3}/.test(raw) });
+  }
+  return out;
+}
+const TOTAL_KW = [/grand\s*total/, /total\s*(amount|due|payable|sales|price|incl)/, /amount\s*(due|payable|paid)/, /balance\s*due/, /net+\s*total/, /\btotal\b/, /\bttl\b/, /total[:：]/,
+  /合\s*計/, /合\s*计/, /総\s*計/, /お会計/, /ご請求/, /お支払/, /请款|应付|实付|實付|總計|总计/, /합\s*계/, /총\s*액/, /결제\s*금액/, /받을\s*금액/,
+  /ยอดรวม|รวมทั้งสิ้น|ยอดสุทธิ|รวมเงิน/, /\bjumlah\b|jumlah\s*bayar|total\s*bayar/, /tổng\s*(cộng|tiền|thanh toán)|thành\s*tiền/, /\bsumme\b|gesamt|totale|importe|montant|a\s*pagar/];
+const EXCL_KW = /sub\s*-?\s*total|小\s*計|小\s*计|\btax\b|\bgst\b|\bvat\b|\bsst\b|service\s*charge|\bsvc\b|change|お釣|おつり|釣\s*銭|找零|거스름|kembali|tiền\s*thừa|tender|\bcash\b|現\s*金|お預|預\s*り|收款|total\s*(qty|quantity|item|items|pcs|disc)|\bitems?\b|点\s*数|discount|rounding|saving|points?|ポイント|内税|消費税|対象|税込対象|税率|税額|\bcard\b|visa|master|paid\s*by/;
+function guessCategory(text) {
+  const x = text.toLowerCase();
+  const rules = [
+    ['hotel', /hotel|hostel|resort|\binn\b|ryokan|airbnb|lodg|accommodation|room\s*charge|ホテル|旅館|宿泊|호텔|酒店|โรงแรม|khách sạn/],
+    ['flights', /airline|airways|air\s*asia|scoot|jetstar|boarding|flight|航空|항공/],
+    ['transport', /taxi|grab|uber|gojek|\bjr\b|railway|rail|metro|subway|mrt|\bbus\b|station|parking|petrol|fuel|toll|shinkansen|suica|pasmo|タクシー|駅|乗車|交通|택시|지하철|出租|地铁|xe\s*ôm|bolt/],
+    ['groceries', /7-?eleven|seven-?eleven|lawson|family\s*mart|familymart|ministop|supermarket|super\s*market|mart\b|grocer|fairprice|giant|cold\s*storage|aeon|don\s*quijote|スーパー|コンビニ|セブン|ローソン|ファミリーマート|편의점|마트|超市|便利店/],
+    ['food', /restaurant|cafe|café|coffee|starbucks|mcdonald|kfc|burger|pizza|ramen|sushi|izakaya|bistro|bakery|bar\b|kitchen|grill|noodle|dining|eatery|food|kopi|bubble\s*tea|ichiran|tea\b|\btable\s*\d|\bpax\b|service\s*charge|soup|rice|chicken|pork|beef|seafood|hawker|kopitiam|レストラン|食堂|ラーメン|寿司|居酒屋|カフェ|珈琲|喫茶|焼肉|うどん|そば|定食|식당|카페|치킨|餐厅|餐廳|咖啡|ร้านอาหาร|nhà hàng|quán/],
+    ['activities', /museum|admission|ticket|tour|park|theme|aquarium|zoo|gallery|temple|shrine|onsen|spa|cinema|universal|disney|入場|拝観|美術館|博物館|입장|门票|門票/],
+    ['shopping', /uniqlo|\bgu\b|mall|store|shop|boutique|outlet|department|daiso|muji|loft|tokyu\s*hands|bic\s*camera|yodobashi|apparel|fashion|ユニクロ|百貨店|ドン・?キホーテ|ビックカメラ|ヨドバシ|무인양품|올리브영|商店|商场/],
+  ];
+  for (const [id, re] of rules) if (re.test(x) && S.settings.categories.some(c => c.id === id)) return id;
+  return null;
+}
+const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
+function findDate(text, t) {
+  const cands = [];
+  const add = (y, m, d) => {
+    y = +y; m = +m; d = +d;
+    if (y < 100) y += 2000; if (y > 2400) y -= 543; // Thai Buddhist calendar
+    if (m > 12 && d <= 12) [m, d] = [d, m];
+    const dt = new Date(y, m - 1, d);
+    if (y >= 2000 && y <= 2100 && dt.getMonth() === m - 1 && dt.getDate() === d) cands.push(isoDate(dt));
+  };
+  const x = text.replace(/\s+/g, ' ');
+  for (const m of x.matchAll(/(?:令和|R)\s?(\d{1,2})\s?[年.\/]\s?(\d{1,2})\s?[月.\/]\s?(\d{1,2})/g)) add(2018 + +m[1], m[2], m[3]);
+  for (const m of x.matchAll(/(\d{4})\s?[\/\-.年]\s?(\d{1,2})\s?[\/\-.月]\s?(\d{1,2})/g)) add(m[1], m[2], m[3]);
+  const us = t.currency === 'USD' || t.home === 'USD';
+  for (const m of x.matchAll(/(?<!\d)(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2}|\d{4})(?!\d)/g)) us ? add(m[3], m[1], m[2]) : add(m[3], m[2], m[1]);
+  for (const m of x.toLowerCase().matchAll(/(\d{1,2})(?:st|nd|rd|th)?[\s\-]*(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?[\s\-,']*(\d{4}|\d{2})(?!\d)/g)) add(m[3], MONTHS[m[2]], m[1]);
+  for (const m of x.toLowerCase().matchAll(/(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?\s*(\d{1,2}),?\s*(\d{4})/g)) add(m[3], MONTHS[m[1]], m[2]);
+  for (const m of x.matchAll(/(\d{1,2})\s?月\s?(\d{1,2})\s?日/g)) add((t.start || today()).slice(0, 4), m[1], m[2]);
+  if (!cands.length) return null;
+  if (t.start) { const lo = t.start, hi = t.end || t.start; const inR = cands.find(d => d >= lo && d <= hi); if (inR) return inR; }
+  return cands.find(d => d <= today()) || cands[0];
+}
+function findMerchant(rows) {
+  const skip = /receipt|tax\s*invoice|invoice|welcome|thank|\btel\b|phone|www\.|http|\.com|reg(istration)?\s*no|gst|uen|address|order|table|date|time|cashier|staff|server|pax|guest|担当|〒|電話|領収|レシート|ご来店|いらっしゃいませ|영수증|收据|发票|收據|ใบเสร็จ|hóa đơn|copy|duplicate/i;
+  for (const r of rows.slice(0, 8)) {
+    const txt = r.replace(/\s{2,}/g, ' ').trim();
+    const letters = (txt.match(/\p{L}/gu) || []).length, digits = (txt.match(/\d/g) || []).length;
+    if (letters < 2 || digits > letters * 0.5 || skip.test(txt) || /\d+\s?[-−‐]\s?\d+/.test(txt) || /^[^\p{L}\p{N}]+$/u.test(txt)) continue;
+    let name = txt.length > 40 ? txt.slice(0, 40).trim() : txt;
+    if (/^[A-Z0-9 &'.,\-]+$/.test(name) && /[A-Z]{3}/.test(name)) name = name.toLowerCase().replace(/\b\p{L}/gu, c => c.toUpperCase());
+    return name;
+  }
+  return null;
+}
+function detectCurrency(text, t) {
+  const x = text.toLowerCase();
+  const has = c => new RegExp('\\b' + c.toLowerCase() + '\\b').test(x) || (CUR_MARKS[c] || []).some(m => x.includes(m));
+  const tripHit = t.currency !== t.home && has(t.currency), homeHit = has(t.home);
+  if (homeHit && !tripHit) return t.home;
+  return t.currency;
+}
+function parseReceipt(res, t) {
+  const rows = ocrRows(res);
+  const text = rows.join('\n');
+  const currency = detectCurrency(text, t);
+  let amount = null, how = '';
+  const totals = [];
+  rows.forEach((r, i) => {
+    const low = r.toLowerCase();
+    const kw = TOTAL_KW.findIndex(re => re.test(low));
+    if (kw < 0 || EXCL_KW.test(low)) return;
+    let vals = moneyIn(r, currency);
+    // keyword on its own row: amount is often on the next row
+    if (!vals.length && rows[i + 1] && !EXCL_KW.test(rows[i + 1].toLowerCase())) vals = moneyIn(rows[i + 1], currency);
+    if (vals.length) totals.push({ v: vals[vals.length - 1].v, kw, i });
+  });
+  if (totals.length) {
+    // prefer explicit "grand total / amount due / balance due / nett total" lines, then the largest total
+    const strong = totals.filter(x => x.kw <= 4), pool = strong.length ? strong : totals;
+    pool.sort((a, b) => b.v - a.v);
+    amount = pool[0].v; how = 'total';
+  } else {
+    let best = null;
+    rows.forEach(r => { if (EXCL_KW.test(r.toLowerCase())) return; for (const m of moneyIn(r, currency)) if ((m.dec || m.sep || ZERO_DEC.has(currency)) && m.v < 1e8 && (!best || m.v > best.v)) best = m; });
+    if (best) { amount = best.v; how = 'largest'; }
+  }
+  if (amount != null) amount = ZERO_DEC.has(currency) ? Math.round(amount) : round2(amount);
+  return { amount, how, currency, date: findDate(text, t), title: findMerchant(rows), category: guessCategory(text), text };
 }
 async function openReceipt(blob, name) {
   if (!blob.type.startsWith('image/')) return shareBlob(blob, name);
@@ -673,9 +889,11 @@ function expenseSheet(t, exp) {
   const foreignTrip = t.currency !== t.home;
   const el = openSheet(`
     <h2><span>${isNew ? 'Add expense' : 'Edit expense'}</span></h2>
+    <div class="row2 field" id="scanRow"><button class="btn ghost sm" id="scanCam" style="padding:10px">📷 Scan receipt</button><button class="btn ghost sm" id="scanGal" style="padding:10px">🖼️ Receipt from gallery</button></div>
+    <div id="scanMsg"></div>
     <div class="field"><div class="amtbox"><input id="ea" inputmode="decimal" placeholder="0.00" value="${f.amount === '' ? '' : f.amount}">
       ${foreignTrip ? `<div class="seg" id="cur"><button data-c="${t.currency}">${t.currency}</button><button data-c="${t.home}">${t.home}</button></div>` : `<b class="muted">${t.home}</b>`}</div>
-      <div id="conv"></div></div>
+      <div id="conv"><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
     <div class="field"><input class="inp" id="et" placeholder="What was it? (e.g. Ichiran ramen)" value="${esc(f.title)}"></div>
     <div class="field"><label>Category</label><div class="cats">${S.settings.categories.map(c => `<button class="cat ${f.category === c.id ? 'on' : ''}" data-cat="${c.id}"><i>${c.icon}</i>${esc(c.name)}</button>`).join('')}</div></div>
     <div class="field"><label>Date</label><input type="date" class="inp" id="ed" value="${f.date}"></div>
@@ -687,20 +905,48 @@ function expenseSheet(t, exp) {
     { onClose: () => urls.forEach(u => URL.revokeObjectURL(u)) });
 
   const amtEl = $('#ea', el);
-  const drawConv = () => {
-    const box = $('#conv', el); const a = num(amtEl.value);
-    if (!foreignTrip || f.currency === t.home) { box.innerHTML = ''; return; }
-    const est = isFinite(a) ? a * t.rate : 0;
-    box.innerHTML = `<p class="hint">≈ ${fmt(est, t.home)} at ${t.rate}. ${f.homeAmount !== '' || f._showCharged ? '' : '<a href="#" id="showCh">Enter actual charged amount</a>'}</p>
-      ${f.homeAmount !== '' || f._showCharged ? `<div style="margin-top:8px"><label class="flabel">Actually charged (${t.home}) — optional</label><input class="inp" id="eh" inputmode="decimal" placeholder="${est ? est.toFixed(2) : ''}" value="${f.homeAmount === '' ? '' : f.homeAmount}"></div>` : ''}`;
-    const sc = $('#showCh', box); if (sc) sc.onclick = ev => { ev.preventDefault(); f._showCharged = true; drawConv(); $('#eh', el).focus(); };
-    const eh = $('#eh', box); if (eh) eh.oninput = () => { f.homeAmount = eh.value.trim() === '' ? '' : num(eh.value); };
+  if (f.rate === undefined) f.rate = '';
+  let advOpen = f.rate !== '' || f.homeAmount !== '';
+  const curDate = () => $('#ed', el).value || f.date;
+  const effRate = () => +f.rate > 0 ? +f.rate : (dayRate(t, curDate()) || t.rate);
+  const baseSrc = () => dayRate(t, curDate()) ? 'rate for ' + fmtDay(curDate()) : 'trip rate';
+  const drawConvLine = () => {
+    const line = $('#convLine', el);
+    if (!foreignTrip || f.currency === t.home) { line.innerHTML = ''; $('#adv', el).innerHTML = ''; return; }
+    const a = num(amtEl.value), r = effRate();
+    const charged = f.homeAmount !== '' && +f.homeAmount > 0;
+    line.innerHTML = charged ? `Charged ${fmt(+f.homeAmount, t.home)}${isFinite(a) && a > 0 ? ` (≈ ${+(f.homeAmount / a).toPrecision(4)} per ${f.currency})` : ''}`
+      : `≈ ${fmt(isFinite(a) ? a * r : 0, t.home)} at ${r} (${+f.rate > 0 ? 'this expense' : baseSrc()})`;
+    if (!advOpen) { line.innerHTML += ` · <a href="#" id="advBtn">Adjust rate</a>`; $('#advBtn', line).onclick = ev => { ev.preventDefault(); advOpen = true; drawAdv(); drawConvLine(); }; }
+    const eh = $('#eh', el); if (eh) eh.placeholder = isFinite(a) && a > 0 ? (a * (+f.rate > 0 ? +f.rate : (dayRate(t, curDate()) || t.rate))).toFixed(2) : '';
+    const er = $('#er', el); if (er) er.placeholder = String(dayRate(t, curDate()) || t.rate);
+  };
+  const drawAdv = () => {
+    const box = $('#adv', el);
+    if (!advOpen || !foreignTrip || f.currency === t.home) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="card" style="padding:12px;margin-top:8px">
+      <label class="flabel">Rate for this expense (1 ${t.currency} = ? ${t.home})</label>
+      <div class="row2"><input class="inp" id="er" inputmode="decimal" value="${f.rate === '' ? '' : f.rate}"><button class="btn ghost" id="erFetch" style="flex:none">Rate on this date</button></div>
+      <p class="hint">Leave blank to use the ${esc(baseSrc())}.</p>
+      <label class="flabel" style="margin-top:12px">Or: actually charged (${t.home})</label>
+      <input class="inp" id="eh" inputmode="decimal" value="${f.homeAmount === '' ? '' : f.homeAmount}">
+      <p class="hint">From your card statement. Overrides any rate.</p></div>`;
+    $('#er', el).oninput = () => { const v = $('#er', el).value.trim(); f.rate = v === '' ? '' : num(v); drawConvLine(); };
+    $('#eh', el).oninput = () => { const v = $('#eh', el).value.trim(); f.homeAmount = v === '' ? '' : num(v); drawConvLine(); };
+    $('#erFetch', el).onclick = async () => {
+      const b = $('#erFetch', el); b.disabled = true; b.textContent = '…';
+      try { const r = await fetchRate(t.currency, t.home, curDate()); f.rate = r.rate; $('#er', el).value = r.rate; toast(`1 ${t.currency} = ${r.rate} ${t.home} on ${r.date}`); drawConvLine(); }
+      catch { toast('Couldn’t fetch a rate — type it in'); }
+      b.disabled = false; b.textContent = 'Rate on this date';
+    };
+    drawConvLine();
   };
   const cur = $('#cur', el);
   const drawCur = () => cur && $$('button', cur).forEach(b => b.classList.toggle('on', b.dataset.c === f.currency));
-  if (cur) $$('button', cur).forEach(b => b.onclick = () => { f.currency = b.dataset.c; if (f.currency === t.home) f.homeAmount = ''; drawCur(); drawConv(); drawSplit(); });
-  drawCur(); drawConv();
-  amtEl.oninput = () => { if (!$('#eh', el)) drawConv(); else { const a = num(amtEl.value); $('#eh', el).placeholder = isFinite(a) ? (a * t.rate).toFixed(2) : ''; } drawSplit(true); };
+  if (cur) $$('button', cur).forEach(b => b.onclick = () => { f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); });
+  drawCur(); drawAdv(); drawConvLine();
+  amtEl.oninput = () => { drawConvLine(); drawSplit(true); };
+  $('#ed', el).addEventListener('change', drawConvLine);
 
   $$('[data-cat]', el).forEach(b => b.onclick = () => { f.category = b.dataset.cat; $$('[data-cat]', el).forEach(x => x.classList.toggle('on', x === b)); });
 
@@ -772,6 +1018,34 @@ function expenseSheet(t, exp) {
   };
   drawRc();
 
+  // scan a receipt: attach it, read it on-device, fill in the form
+  const scanMsg = html => { $('#scanMsg', el).innerHTML = html ? `<div class="card" style="padding:10px 12px;margin:-6px 0 14px;font-size:13.5px">${html}</div>` : ''; };
+  const doScan = async camera => {
+    const files = await pickFiles({ camera, imagesOnly: true, single: true });
+    if (!files.length) return;
+    const file = files[0];
+    scanMsg('⏳ Reading receipt…');
+    const stored = await compressImage(file);
+    added.push({ id: uid(), blob: stored, type: stored.type, name: file.name || 'receipt.jpg' });
+    drawRc();
+    let r;
+    try { r = parseReceipt(await runOCR(file, t), t); }
+    catch (e) { scanMsg(`Receipt attached, but it couldn’t be read: ${esc(e && e.message || e)}`); return; }
+    const got = [];
+    if (r.currency !== f.currency && (r.currency === t.home || r.currency === t.currency)) { f.currency = r.currency; drawCur(); drawAdv(); got.push(r.currency); }
+    if (r.amount) { amtEl.value = r.amount; got.push('amount'); }
+    if (r.title && !$('#et', el).value.trim()) { $('#et', el).value = r.title; got.push('name'); }
+    if (r.date) { $('#ed', el).value = r.date; got.push('date'); }
+    if (r.category) { f.category = r.category; $$('[data-cat]', el).forEach(x => x.classList.toggle('on', x.dataset.cat === r.category)); got.push('category'); }
+    drawConvLine(); drawSplit();
+    const note = r.how === 'largest' ? ' Couldn’t spot a “total” line, so I used the largest amount.' : '';
+    scanMsg((got.length ? `✓ Filled ${got.join(', ')}. Please check before saving.${note}` : 'Couldn’t find details on this receipt — it’s attached, fill in the rest manually.')
+      + ` <a href="#" id="ocrText" style="color:var(--accent);font-weight:600;text-decoration:none">Show text</a><pre id="ocrPre" style="display:none;white-space:pre-wrap;font-size:12px;max-height:200px;overflow:auto;margin:8px 0 0">${esc(r.text)}</pre>`);
+    $('#ocrText', el).onclick = ev => { ev.preventDefault(); const p = $('#ocrPre', el); p.style.display = p.style.display === 'none' ? 'block' : 'none'; };
+  };
+  $('#scanCam', el).onclick = () => doScan(true);
+  $('#scanGal', el).onclick = () => doScan(false);
+
   $('#cancel', el) && ($('#cancel', el).onclick = () => closeSheet());
   $('#del', el) && ($('#del', el).onclick = async () => {
     if (await ask('Delete expense?', 'This also deletes any attached receipts.', 'Delete', true)) {
@@ -785,8 +1059,9 @@ function expenseSheet(t, exp) {
     f.title = $('#et', el).value.trim();
     f.date = $('#ed', el).value || today();
     f.notes = $('#en', el).value.trim();
-    if (f.currency === t.home) f.homeAmount = '';
+    if (f.currency === t.home) { f.homeAmount = ''; f.rate = ''; }
     if (f.homeAmount !== '' && !(f.homeAmount > 0)) return toast('Charged amount should be a number');
+    if (f.rate !== '' && !(f.rate > 0)) return toast('Rate should be a number');
     if (multi) {
       if (f.split.mode === 'equal') { if (!f.split.ids.length) return toast('Pick who to split with'); delete f.split.amounts; }
       else {
@@ -795,7 +1070,6 @@ function expenseSheet(t, exp) {
         f.split = { mode: 'exact', amounts: Object.fromEntries(Object.entries(am).filter(([, v]) => +v > 0)) };
       }
     } else { f.paidBy = me; f.split = { mode: 'equal', ids: [me] }; }
-    delete f._showCharged;
     for (const id of removed) await db.del('receipts', id);
     for (const r of added) await db.put('receipts', { id: r.id, expenseId: f.id, blob: r.blob });
     f.receipts = [...f.receipts.filter(r => !removed.includes(r.id)), ...added.map(r => ({ id: r.id, type: r.type, name: r.name }))];
@@ -849,11 +1123,11 @@ const safeName = s => s.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') ||
 function exportCSV(t) {
   const q = v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   const multi = t.members.length > 1;
-  const head = ['Date', 'Type', 'Description', 'Category', 'Amount', 'Currency', `Amount (${t.home})`, ...(multi ? ['Paid by', 'Split / To', ...t.members.map(m => `Share: ${m.name}`)] : []), 'Receipts', 'Notes'];
+  const head = ['Date', 'Type', 'Description', 'Category', 'Amount', 'Currency', 'Rate', `Amount (${t.home})`, ...(multi ? ['Paid by', 'Split / To', ...t.members.map(m => `Share: ${m.name}`)] : []), 'Receipts', 'Notes'];
   const rows = expensesOf(t.id).sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt).map(e => {
     const sh = shares(e, t), pay = e.kind === 'payment';
     return [e.date, pay ? 'Payment' : 'Expense', pay ? `${memName(t, e.paidBy)} paid ${memName(t, e.to)}` : (e.title || catOf(e.category).name), pay ? '' : catOf(e.category).name,
-      e.amount, e.currency, round2(homeAmt(e, t)),
+      e.amount, e.currency, e.currency === t.home ? 1 : (e.homeAmount !== '' && +e.homeAmount > 0 ? +(e.homeAmount / e.amount).toPrecision(6) : rateFor(e, t)), round2(homeAmt(e, t)),
       ...(multi ? [memName(t, e.paidBy), pay ? memName(t, e.to) : Object.keys(sh).map(id => memName(t, id)).join(' / '), ...t.members.map(m => sh[m.id] ? round2(sh[m.id]) : '')] : []),
       (e.receipts || []).length, e.notes];
   });

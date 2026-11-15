@@ -2,10 +2,11 @@
 
 A personal, offline trip expense tracker for Android, like Splitwise but private and free.
 
-- Trips with dates, a trip currency + home currency (manual or live exchange rate) and an optional budget
+- Trips with dates, a trip currency + home currency and an optional budget
+- Exchange rates at three levels: a trip default, per day (with one-tap historical rates), or per expense; plus an optional "actually charged" amount
+- Scan a receipt: on-device text recognition (Google ML Kit, works offline; Latin, Japanese, Chinese, Korean) fills in the amount, date, shop name, category and currency
 - Expenses by category (Food, Transport, Hotel, Flights, Shopping, Activities, Groceries, Other; editable in Settings)
 - Receipt photos (camera or gallery) and PDF receipts attached to each expense
-- Optional "actually charged" amount in your home currency, to match your card statement
 - Optional travel buddies: paid-by, equal or exact splits, net balances, suggested settle-ups, recorded payments
 - Summary by category, by day and by person; search and category filter
 - CSV export per trip; full backup/restore (including receipt photos) in Settings

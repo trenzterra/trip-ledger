@@ -1,0 +1,8 @@
+{
+  "appId": "com.reuben.tripledger",
+  "appName": "Trip Ledger",
+  "webDir": "www",
+  "plugins": {
+    "SystemBars": { "insetsHandling": "css", "initialViewportFitValueHint": "cover" }
+  }
+}

@@ -7,6 +7,7 @@ A personal, offline trip expense tracker for Android, like Splitwise but private
 - Scan a receipt: on-device text recognition (Google ML Kit, works offline; Latin, Japanese, Chinese, Korean) fills in the amount, date, shop name, category and currency
 - Optional: read receipts with Google Gemini using a free API key from aistudio.google.com (Settings ▸ Receipt reading). Better on messy or foreign receipts, translates items, and picks up card charges in your home currency
 - Expenses by category (Food, Transport, Hotel, Flights, Shopping, Activities, Groceries, Other; editable in Settings)
+- Itemised expenses: list items on any expense; split "by item" (tap who had what, shared items split equally, tax/service shared in proportion). Scanned receipts fill in the items
 - Receipt photos (camera or gallery) and PDF receipts attached to each expense
 - Optional travel buddies: paid-by, equal or exact splits, net balances, suggested settle-ups, recorded payments
 - Summary by category, by day and by person; search and category filter

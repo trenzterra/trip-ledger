@@ -56,6 +56,11 @@ input,select,textarea{font:inherit;color:var(--ink)}
 .spin{display:inline-block;width:15px;height:15px;border:2.5px solid var(--accent-soft);border-top-color:var(--accent);border-radius:99px;animation:spin .8s linear infinite;vertical-align:-3px;margin-right:8px}
 .scanstat{border:1.5px solid var(--accent)!important}
 .scanstat .steps{color:var(--muted);font-size:12.5px;margin-top:4px}
+.tgbar{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:13px;color:var(--muted);margin:-4px 2px 12px}
+.tgbar span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tgbar a{color:var(--accent);font-weight:600;text-decoration:none}
+.review{color:var(--danger);font-weight:600}
+code{font-family:ui-monospace,Menlo,monospace;font-size:.92em;background:var(--line);padding:1px 5px;border-radius:5px}
 .swipehint{text-align:center;font-size:12px;color:var(--muted);margin:14px 0 0}
 .trip .em{font-size:28px;width:52px;height:52px;border-radius:14px;background:var(--accent-soft);display:grid;place-items:center;flex:none}
 .trip .mid{flex:1;min-width:0}
@@ -559,7 +564,7 @@ function renderHome() {
   $('#gear').onclick = () => go('#/settings');
   $('#newTrip').onclick = () => tripSheet();
   $$('.trip').forEach(b => {
-    b.onclick = () => { S.tab = 'list'; S.cat = null; S.q = ''; go('#/trip/' + b.dataset.id); };
+    b.onclick = () => { S.tab = 'list'; S.cat = null; S.q = ''; go('#/trip/' + b.dataset.id); if (tripOf(b.dataset.id).tgChat && Date.now() - tgLast > 15000) syncTelegram(); };
     enableSwipe(b.parentElement, () => swipeDeleteTrip(tripOf(b.dataset.id)));
   });
 }
@@ -588,6 +593,7 @@ function renderTrip(t) {
         </div>
         ${budget ? `<div class="bar ${tot.total > budget ? 'over' : ''}"><i style="width:${Math.min(100, tot.total / budget * 100)}%"></i></div>` : ''}
       </div>
+      ${(() => { const rv = expensesOf(t.id).filter(e => e.review).length; return t.tgChat || rv ? `<div class="tgbar">${t.tgChat ? `<span>📨 ${esc(t.tgTitle || 'Telegram')} · synced <span id="tgAgo" style="flex:none">${esc(tgAgo())}</span></span><a href="#" id="tgSync">Sync</a>` : '<span></span>'}${rv ? `<b class="review" style="flex:none">⚠️ ${rv} need${rv === 1 ? 's' : ''} an amount</b>` : ''}</div>` : ''; })()}
       <div class="tabs">
         <button data-tab="list" class="${S.tab === 'list' ? 'on' : ''}">Expenses</button>
         <button data-tab="sum" class="${S.tab === 'sum' ? 'on' : ''}">Summary</button>
@@ -597,6 +603,7 @@ function renderTrip(t) {
     </div>
     <button class="fab" id="addEx" ${S.sel ? 'style="display:none"' : ''}><span style="font-size:20px;line-height:1">＋</span> Add expense</button>`;
   $('#back').onclick = goBack;
+  const ts = $('#tgSync'); if (ts) ts.onclick = ev => { ev.preventDefault(); ts.textContent = '…'; syncTelegram({ manual: true }); };
   if (S.sel) {
     $('#selX').onclick = exitSelect;
     $('#selDel').onclick = () => deleteSelected(t);
@@ -609,6 +616,7 @@ function renderTrip(t) {
   $('#more').onclick = () => menu([
     { icon: '✏️', label: 'Edit trip', run: () => tripSheet(t) },
     ...(t.currency !== t.home ? [{ icon: '💱', label: 'Exchange rates by day', run: () => ratesSheet(t) }] : []),
+    { icon: '📨', label: t.tgChat ? 'Telegram group (linked)' : 'Link a Telegram group', run: () => telegramSheet(t) },
     ...(multi ? [{ icon: '🤝', label: 'Record a payment', run: () => paymentSheet(t) }] : []),
     { icon: '📄', label: 'Export CSV', run: () => exportCSV(t) },
     { icon: '🗑️', label: 'Delete trip', danger: true, run: async () => {
@@ -635,9 +643,11 @@ function exRow(e, t) {
   const sub = [c.name];
   if (multi) sub.push(esc(memName(t, e.paidBy)) + ' paid');
   if ((e.receipts || []).length) sub.push('📎' + e.receipts.length);
+  if (e.via) sub.push('📨');
+  if (e.review) sub.unshift('<span class="review">⚠️ Needs amount</span>');
   return swipeWrap(`<button class="ex sw-fg ${S.sel && S.sel.has(e.id) ? 'sel' : ''}" data-id="${e.id}"><div class="ck">✓</div><div class="ic" style="background:${c.color}22">${c.icon}</div>
     <div class="mid"><b>${esc(e.title || c.name)}</b><small>${sub.join(' · ')}</small></div>
-    <div class="amt">${fmt(e.amount, e.currency)}${foreign ? `<small>${fmt(homeAmt(e, t), t.home)}</small>` : ''}</div></button>`);
+    <div class="amt">${e.review ? '<span class="review">—</span>' : fmt(e.amount, e.currency)}${foreign && !e.review ? `<small>${fmt(homeAmt(e, t), t.home)}</small>` : ''}</div></button>`);
 }
 
 function renderList(t, body) {
@@ -927,7 +937,7 @@ function guessCategory(text) {
     ['flights', /airline|airways|air\s*asia|scoot|jetstar|boarding|flight|航空|항공/],
     ['transport', /taxi|grab|uber|gojek|\bjr\b|railway|rail|metro|subway|mrt|\bbus\b|station|parking|petrol|fuel|toll|shinkansen|suica|pasmo|タクシー|駅|乗車|交通|택시|지하철|出租|地铁|xe\s*ôm|bolt/],
     ['groceries', /7-?eleven|seven-?eleven|lawson|family\s*mart|familymart|ministop|supermarket|super\s*market|mart\b|grocer|fairprice|giant|cold\s*storage|aeon|don\s*quijote|スーパー|コンビニ|セブン|ローソン|ファミリーマート|편의점|마트|超市|便利店/],
-    ['food', /restaurant|cafe|café|coffee|starbucks|mcdonald|kfc|burger|pizza|ramen|sushi|izakaya|bistro|bakery|bar\b|kitchen|grill|noodle|dining|eatery|food|kopi|bubble\s*tea|ichiran|tea\b|\btable\s*\d|\bpax\b|service\s*charge|soup|rice|chicken|pork|beef|seafood|hawker|kopitiam|レストラン|食堂|ラーメン|寿司|居酒屋|カフェ|珈琲|喫茶|焼肉|うどん|そば|定食|식당|카페|치킨|餐厅|餐廳|咖啡|ร้านอาหาร|nhà hàng|quán/],
+    ['food', /restaurant|cafe|café|coffee|starbucks|mcdonald|kfc|burger|pizza|ramen|sushi|izakaya|bistro|bakery|bar\b|kitchen|grill|noodle|dining|eatery|food|kopi|bubble\s*tea|ichiran|tea\b|dinner|lunch|breakfast|brunch|supper|meal|snack|drinks?\b|beer|\btable\s*\d|\bpax\b|service\s*charge|soup|rice|chicken|pork|beef|seafood|hawker|kopitiam|レストラン|食堂|ラーメン|寿司|居酒屋|カフェ|珈琲|喫茶|焼肉|うどん|そば|定食|식당|카페|치킨|餐厅|餐廳|咖啡|ร้านอาหาร|nhà hàng|quán/],
     ['activities', /museum|admission|ticket|tour|park|theme|aquarium|zoo|gallery|temple|shrine|onsen|spa|cinema|universal|disney|入場|拝観|美術館|博物館|입장|门票|門票/],
     ['shopping', /uniqlo|\bgu\b|mall|store|shop|boutique|outlet|department|daiso|muji|loft|tokyu\s*hands|bic\s*camera|yodobashi|apparel|fashion|ユニクロ|百貨店|ドン・?キホーテ|ビックカメラ|ヨドバシ|무인양품|올리브영|商店|商场/],
   ];
@@ -1104,7 +1114,7 @@ function expenseSheet(t, exp) {
     <h2><span>${isNew ? 'Add expense' : 'Edit expense'}</span></h2>
     <div class="row2 field" id="scanRow"><button class="btn ghost sm" id="scanCam" style="padding:10px">📷 Scan receipt</button><button class="btn ghost sm" id="scanGal" style="padding:10px">🖼️ Receipt from gallery</button></div>
     <div id="scanMsg"></div>
-    <div class="field"><div class="amtbox"><input id="ea" inputmode="decimal" placeholder="0.00" value="${f.amount === '' ? '' : f.amount}">
+    <div class="field"><div class="amtbox"><input id="ea" inputmode="decimal" placeholder="0.00" value="${f.amount === '' || f.review ? '' : f.amount}">
       ${foreignTrip ? `<div class="seg" id="cur"><button data-c="${t.currency}">${t.currency}</button><button data-c="${t.home}">${t.home}</button></div>` : `<b class="muted">${t.home}</b>`}</div>
       <div id="conv"><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
     <div class="field"><input class="inp" id="et" placeholder="What was it? (e.g. Ichiran ramen)" value="${esc(f.title)}"></div>
@@ -1113,6 +1123,7 @@ function expenseSheet(t, exp) {
     ${multi ? `<div class="field"><label>Paid by</label><div class="chips" id="pb">${t.members.map(m => `<button class="chip ${f.paidBy === m.id ? 'on' : ''}" data-p="${m.id}">${esc(m.name)}</button>`).join('')}</div></div>
     <div class="field"><label style="display:flex;justify-content:space-between;align-items:center">Split <span class="seg" id="sm"><button data-s="equal">Equally</button><button data-s="exact">Exact amounts</button></span></label><div id="split"></div></div>` : ''}
     <div class="field"><label>Receipts</label><div class="rcpts" id="rc"></div></div>
+    ${f.via ? `<p class="hint" style="margin:-4px 4px 12px">📨 Added by ${esc(f.via.name)} via Telegram</p>` : ''}
     <div class="field"><label>Notes</label><textarea class="inp" id="en" placeholder="Optional">${esc(f.notes)}</textarea></div>
     <div class="actions">${isNew ? '<button class="btn ghost" id="cancel">Cancel</button>' : '<button class="btn danger" id="del">Delete</button>'}<button class="btn" id="save">Save</button></div>`,
     { onClose: () => { urls.forEach(u => URL.revokeObjectURL(u)); if (reading) reading.ctrl.abort(); } });
@@ -1317,7 +1328,7 @@ function expenseSheet(t, exp) {
   $('#save', el).onclick = async () => {
     const a = num(amtEl.value);
     if (!(a > 0)) { amtEl.focus(); return toast('Enter an amount'); }
-    f.amount = round2(a);
+    f.amount = round2(a); delete f.review;
     f.title = $('#et', el).value.trim();
     f.date = $('#ed', el).value || today();
     f.notes = $('#en', el).value.trim();
@@ -1401,7 +1412,7 @@ async function backup() {
   const recs = await db.all('receipts');
   const receipts = [];
   for (const r of recs) receipts.push({ id: r.id, expenseId: r.expenseId, type: r.blob.type, data: await blobToB64(r.blob) });
-  const json = JSON.stringify({ app: 'trip-ledger', version: 1, exportedAt: new Date().toISOString(), settings: { ...S.settings, geminiKey: undefined }, trips: S.trips, expenses: S.expenses, receipts });
+  const json = JSON.stringify({ app: 'trip-ledger', version: 1, exportedAt: new Date().toISOString(), settings: { ...S.settings, geminiKey: undefined, tgToken: undefined, tgOffset: undefined }, trips: S.trips, expenses: S.expenses, receipts });
   await shareBlob(new Blob([json], { type: 'application/json' }), `trip-ledger-backup-${today()}.json`);
 }
 async function restore() {
@@ -1414,9 +1425,289 @@ async function restore() {
   for (const t of data.trips) await db.put('trips', t);
   for (const e of data.expenses) await db.put('expenses', e);
   for (const r of data.receipts) await db.put('receipts', { id: r.id, expenseId: r.expenseId, blob: b64ToBlob(r.data, r.type) });
-  S.settings = { ...S.settings, ...data.settings, geminiKey: S.settings.geminiKey }; await saveSettings();
+  S.settings = { ...S.settings, ...data.settings, geminiKey: S.settings.geminiKey, tgToken: S.settings.tgToken, tgOffset: S.settings.tgOffset, tgBotName: S.settings.tgBotName }; await saveSettings();
   S.trips = data.trips; S.expenses = data.expenses;
   toast('Backup restored'); rerender();
+}
+
+/* ---------- Telegram bot (inbox mode: the app pulls messages when open) ---------- */
+let tgBusy = false, tgLast = 0;
+const tgHttp = () => (isNative && Cap.Plugins && Cap.Plugins.CapacitorHttp) || null;
+async function tgApi(method, params = {}) {
+  const token = (S.settings.tgToken || '').trim();
+  if (!token) throw new Error('Add your Telegram bot token in Settings');
+  const url = `https://api.telegram.org/bot${token}/${method}`;
+  let j;
+  const H = tgHttp();
+  if (H) { const r = await H.post({ url, headers: { 'Content-Type': 'application/json' }, data: params, connectTimeout: 15000, readTimeout: 30000 }); j = typeof r.data === 'string' ? JSON.parse(r.data) : r.data; }
+  else { const r = await fetchT(url, 30000, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params) }); j = await r.json(); }
+  if (!j || !j.ok) {
+    const d = (j && j.description) || 'Telegram error';
+    if (/unauthorized|not found/i.test(d)) throw new Error('Bot token was rejected — check it in Settings');
+    throw new Error(d);
+  }
+  return j.result;
+}
+async function tgDownload(fileId) {
+  const f = await tgApi('getFile', { file_id: fileId });
+  const url = `https://api.telegram.org/file/bot${S.settings.tgToken.trim()}/${f.file_path}`;
+  const H = tgHttp();
+  if (H) { const r = await H.get({ url, responseType: 'blob', connectTimeout: 15000, readTimeout: 60000 }); return b64ToBlob(r.data, 'image/jpeg'); }
+  const r = await fetchT(url, 60000); const b = await r.blob(); return b.type.startsWith('image/') ? b : new Blob([b], { type: 'image/jpeg' });
+}
+const tgSay = (chat, text, replyTo) => tgApi('sendMessage', { chat_id: chat, text, ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}) }).catch(e => console.warn('tg send', e));
+const tgN = (t, id) => { const m = t.members.find(x => x.id === id); return m ? (m.tgName || m.name) : '?'; };
+const moneyBoth = (amt, cur, t, home) => fmt(amt, cur) + (cur !== t.home ? ` (≈ ${fmt(home, t.home)})` : '');
+function tgCode() { const c = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 5; i++) s += c[Math.floor(Math.random() * c.length)]; return s; }
+function tgTripForUser(uid) {
+  const ts = S.trips.filter(t => t.tgChat && t.members.some(m => m.tg === uid));
+  const d = today();
+  return ts.find(t => t.start && t.start <= d && (!t.end || t.end >= d)) || ts.sort((a, b) => (b.start || '').localeCompare(a.start || ''))[0] || null;
+}
+async function tgMember(t, from) {
+  let m = t.members.find(x => x.tg === from.id);
+  if (m) return { m, isNew: false };
+  const first = (from.first_name || from.username || 'Friend').trim();
+  m = t.members.find(x => !x.tg && x.name.trim().toLowerCase() === first.toLowerCase());
+  let isNew = false;
+  if (m) m.tg = from.id;
+  else {
+    let name = first;
+    if (t.members.some(x => x.name.toLowerCase() === name.toLowerCase())) name = first + (from.last_name ? ' ' + from.last_name[0] + '.' : ' (' + (from.username || from.id) + ')');
+    m = { id: uid(), name, tg: from.id }; t.members.push(m); isNew = true;
+  }
+  await saveTrip(t);
+  return { m, isNew };
+}
+const TG_CUR = { 's$': 'SGD', 'us$': 'USD', '$': null, '¥': 'JPY', '￥': 'JPY', '円': 'JPY', '元': 'CNY', '€': 'EUR', '£': 'GBP', '₩': 'KRW', '원': 'KRW', '฿': 'THB', 'บาท': 'THB', '₫': 'VND', '₱': 'PHP', '₹': 'INR', 'rm': 'MYR', 'rp': 'IDR', 'nt$': 'TWD', 'hk$': 'HKD', 'a$': 'AUD' };
+const TG_AMT = /^\s*(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|rm|rp|[a-z]{3}(?=\s*\d))?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k\b)?\s*(円|元|원|บาท|[a-z]{3}\b)?/i;
+const tgStartsWithAmount = s => { const m = String(s || '').match(TG_AMT); return !!(m && m[2] && (m.index === 0)); };
+function tgParse(text, t, sender) {
+  let s = ' ' + String(text || '').replace(/\s+/g, ' ').trim() + ' ';
+  const out = { amount: null, currency: t.currency, paidBy: sender.id, splitIds: t.members.map(m => m.id), category: null, title: '', warn: '' };
+  // #category
+  s = s.replace(/#(\S+)/g, (_, tag) => { const c = S.settings.categories.find(c => c.id === tag.toLowerCase() || c.name.toLowerCase() === tag.toLowerCase()); if (c) { out.category = c.id; return ' '; } return ' ' + tag + ' '; });
+  const findMem = n => { n = n.toLowerCase().replace(/^@/, ''); if (n === 'me' || n === 'i') return sender; return t.members.find(m => m.name.toLowerCase() === n) || t.members.find(m => m.name.toLowerCase().startsWith(n)); };
+  // paid by X
+  s = s.replace(/\bpaid by\s+(@?[\p{L}\d_]+)/iu, (all, n) => { const m = findMem(n); if (m) { out.paidBy = m.id; return ' '; } return all; });
+  // split / for / with
+  s = s.replace(/\b(split(?: with)?|for|with)\s+((?:@?[\p{L}\d_]+(?:\s*(?:,|&|and)\s*|\s+)?)+)\s*$/iu, (all, kw, names) => {
+    const k = kw.toLowerCase();
+    if (/^(all|everyone|everybody|all of us)\b/i.test(names.trim())) { out.splitIds = t.members.map(m => m.id); return ' '; }
+    const ms = names.split(/\s*(?:,|&|\band\b)\s*|\s+/).filter(Boolean).map(findMem);
+    if (!ms.length || ms.some(x => !x)) return all;
+    const ids = new Set(ms.map(m => m.id));
+    if (k === 'with' || k === 'split with') ids.add(sender.id);
+    out.splitIds = t.members.map(m => m.id).filter(id => ids.has(id));
+    return ' ';
+  });
+  // amount (+currency) anywhere; first one wins
+  const re = /(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|\brm|\brp|\b[a-z]{3}(?=\s*\d))?\s*(?<![\d.,])(\d[\d,]*(?:\.\d{1,2})?)(?![\d])\s*(k\b)?\s*(円|元|원|บาท|\b[a-z]{3}\b)?/i;
+  const m = s.match(re);
+  if (m) {
+    let cur = null;
+    const pre = (m[1] || '').toLowerCase(), post = (m[4] || '').toLowerCase();
+    const code = c => { const u = c.toUpperCase(); return /^[A-Z]{3}$/.test(u) && (CURRENCIES.includes(u) || u === t.home || u === t.currency) ? u : null; };
+    if (pre) cur = TG_CUR[pre] !== undefined ? TG_CUR[pre] : code(pre);
+    if (!cur && post) cur = TG_CUR[post] !== undefined ? TG_CUR[post] : code(post);
+    if (pre === '$' && !cur) cur = ['SGD', 'USD', 'AUD', 'HKD', 'TWD', 'NZD', 'CAD'].includes(t.currency) ? t.currency : t.home;
+    if ((cur === 'JPY' || cur === 'CNY') && (t.currency === 'JPY' || t.currency === 'CNY')) cur = t.currency;
+    let v = parseMoney(m[2], cur || t.currency);
+    if (m[3]) v *= 1000;
+    if (v > 0) {
+      out.amount = v;
+      if (cur && cur !== t.currency && cur !== t.home) { out.warn = `I can only record ${t.currency} or ${t.home}, so I saved it as ${t.currency} — check it.`; cur = t.currency; }
+      out.currency = cur || t.currency;
+      const used = m[0]; const keepPost = post && !(TG_CUR[post] !== undefined || code(post)) ? ' ' + m[4] : '';
+      s = s.replace(used, ' ' + keepPost + ' ');
+    }
+  }
+  if (out.amount != null) out.amount = ZERO_DEC.has(out.currency) ? Math.round(out.amount) : round2(out.amount);
+  let title = s.replace(/\s+/g, ' ').trim().replace(/^[-–:,.]+|[-–:,.]+$/g, '').trim();
+  if (title) title = title[0].toUpperCase() + title.slice(1);
+  out.title = title.slice(0, 60);
+  if (!out.category) out.category = guessCategory(title) || (S.settings.categories.some(c => c.id === 'other') ? 'other' : S.settings.categories[0].id);
+  return out;
+}
+function tgHelp(t) {
+  const ex = t ? fmt(t.currency === 'JPY' ? 3200 : 25, t.currency) : '25';
+  return `🧾 Trip Ledger${t ? ` — “${t.name}”` : ''}
+
+Add an expense you paid (split with everyone):
+  ${t && t.currency === 'JPY' ? '3200' : '25'} ramen
+  /add 45 taxi for me — only you
+  /add 120 dinner with Alex — you and Alex
+  /add 60 SGD hotel paid by Ben  #hotel
+Receipt: send a photo with the caption /add (or send it to me privately) and I'll read it.
+
+/balance — who owes whom
+/summary — totals by category
+/list — latest expenses
+/undo — remove your last expense
+/join — join this trip
+
+Expenses are saved when the trip owner opens the app, so my replies may take a while.`;
+}
+async function tgHandle(u) {
+  const m = u.message;
+  if (!m || !m.chat || !m.from || m.from.is_bot) return 0;
+  const raw = (m.text || m.caption || '').trim();
+  const cm = raw.match(/^\/([a-z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+  const cmd = cm ? cm[1].toLowerCase() : null, arg = cm ? (cm[2] || '').trim() : raw;
+  const priv = m.chat.type === 'private';
+  if (cmd === 'link') {
+    const t = S.trips.find(x => x.tgCode && x.tgCode === arg.toUpperCase());
+    if (!t) { await tgSay(m.chat.id, 'That link code doesn’t match a trip. Open the trip in Trip Ledger ▸ ⋯ ▸ Telegram group to get the code.', m.message_id); return 0; }
+    if (priv) { await tgSay(m.chat.id, 'Send /link in the trip’s group chat, not here.', m.message_id); return 0; }
+    t.tgChat = m.chat.id; t.tgTitle = m.chat.title || 'Telegram group'; t.members[0].tg = m.from.id; t.members[0].tgName = m.from.first_name || t.members[0].name; delete t.tgCode;
+    await saveTrip(t);
+    await tgSay(m.chat.id, `✓ This group is now linked to the trip “${t.name}”. Everyone: send /join so you’re included in splits.\n\n` + tgHelp(t));
+    return 1;
+  }
+  const t = priv ? tgTripForUser(m.from.id) : S.trips.find(x => x.tgChat === m.chat.id);
+  if (!t) {
+    if (priv && (cmd || m.photo || raw)) await tgSay(m.chat.id, 'I don’t know which trip you’re on yet. Post /join in your trip’s group chat first, then you can send me receipts here.', m.message_id);
+    return 0;
+  }
+  const relevant = cmd || priv || tgStartsWithAmount(raw) || (m.photo && /^(r|receipt)\b/i.test(raw));
+  if (!relevant) return 0;
+  if (cmd && !['add', 'join', 'start', 'help', 'balance', 'summary', 'list', 'undo'].includes(cmd)) return 0;
+  const { m: mem, isNew } = await tgMember(t, m.from);
+  const hi = isNew ? `👋 Added ${mem.name} to the trip. ` : '';
+  if (cmd === 'join' || cmd === 'start') { await tgSay(m.chat.id, (hi || `You’re already on the trip, ${mem.tgName || mem.name}. `) + 'Send /help to see what I can do.', m.message_id); if (cmd === 'start' && priv) await tgSay(m.chat.id, tgHelp(t)); return 1; }
+  if (cmd === 'help') { await tgSay(m.chat.id, tgHelp(t), m.message_id); return 1; }
+  if (cmd === 'balance') {
+    const bal = balances(t), st = settlements(bal);
+    const lines = t.members.map(x => { const v = bal[x.id]; return `${x.tgName || x.name}: ${Math.abs(v) < 0.005 ? 'settled' : (v > 0 ? 'gets back ' : 'owes ') + fmt(Math.abs(v), t.home)}`; });
+    await tgSay(m.chat.id, `💰 Balances — ${t.name}\n${lines.join('\n')}${st.length ? '\n\nTo settle up:\n' + st.map(x => `• ${tgN(t, x.from)} → ${tgN(t, x.to)}: ${fmt(x.amt, t.home)}`).join('\n') : '\n\n🎉 All settled up'}`, m.message_id);
+    return 1;
+  }
+  if (cmd === 'summary') {
+    const tot = tripTotals(t), ex = expensesOf(t.id).filter(e => e.kind !== 'payment');
+    const byCat = {}; ex.forEach(e => byCat[e.category] = (byCat[e.category] || 0) + homeAmt(e, t));
+    const sh = {}; ex.forEach(e => { for (const [id, v] of Object.entries(shares(e, t))) sh[id] = (sh[id] || 0) + v; });
+    await tgSay(m.chat.id, `📊 ${t.name}: ${fmt(tot.total, t.home)} over ${tot.count} expense${tot.count === 1 ? '' : 's'}\n\n${Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([c, v]) => `${catOf(c).icon} ${catOf(c).name}: ${fmt(v, t.home)}`).join('\n')}\n\nEach person’s share:\n${t.members.map(x => `${x.tgName || x.name}: ${fmt(sh[x.id] || 0, t.home)}`).join('\n')}`, m.message_id);
+    return 1;
+  }
+  if (cmd === 'list') {
+    const ex = expensesOf(t.id).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt).slice(0, 10);
+    await tgSay(m.chat.id, ex.length ? `🧾 Latest — ${t.name}\n` + ex.map(e => e.kind === 'payment' ? `${e.date.slice(5)} ${tgN(t, e.paidBy)} paid ${tgN(t, e.to)} ${fmt(e.amount, e.currency)}` : `${e.date.slice(5)} ${e.title || catOf(e.category).name} — ${e.review ? 'amount needed' : fmt(e.amount, e.currency)} (${tgN(t, e.paidBy)})`).join('\n') : 'No expenses yet.', m.message_id);
+    return 1;
+  }
+  if (cmd === 'undo') {
+    const e = expensesOf(t.id).filter(x => x.via && x.via.by === m.from.id).sort((a, b) => b.createdAt - a.createdAt)[0];
+    if (!e) { await tgSay(m.chat.id, 'You haven’t added anything here that I can undo.', m.message_id); return 0; }
+    await deleteExpense(e);
+    await tgSay(m.chat.id, `↩️ Removed “${e.title || catOf(e.category).name}” (${e.review ? 'no amount' : fmt(e.amount, e.currency)}).`, m.message_id);
+    return 1;
+  }
+  // an expense: /add …, an amount-first message, or a receipt photo
+  const p = tgParse(arg.replace(/^(r|receipt)\b/i, ''), t, mem);
+  const e = {
+    id: uid(), tripId: t.id, kind: 'expense', title: p.title, amount: p.amount || 0, currency: p.currency, homeAmount: '', rate: '',
+    category: p.category, date: isoDate(new Date(m.date * 1000)), paidBy: p.paidBy, split: { mode: 'equal', ids: p.splitIds },
+    notes: '', receipts: [], createdAt: Date.now(), via: { chat: m.chat.id, msg: m.message_id, by: m.from.id, name: mem.tgName || mem.name },
+  };
+  let readNote = '';
+  if (m.photo && m.photo.length) {
+    try {
+      const blob = await tgDownload(m.photo[m.photo.length - 1].file_id);
+      const stored = await compressImage(blob);
+      const rid = uid();
+      await db.put('receipts', { id: rid, expenseId: e.id, blob: stored });
+      e.receipts.push({ id: rid, type: stored.type, name: 'telegram-receipt.jpg' });
+      if (!p.amount) {
+        const useGem = S.settings.ocrEngine === 'gemini' && (S.settings.geminiKey || '').trim();
+        try {
+          const r = useGem ? await geminiReceipt(blob, t) : parseReceipt(await runOCR(blob, t), t);
+          if (r.amount) { e.amount = r.amount; if (r.currency === t.home || r.currency === t.currency) e.currency = r.currency; }
+          if (r.title && !e.title) e.title = r.title;
+          if (r.date) e.date = r.date;
+          if (r.category && !/#/.test(arg)) e.category = r.category;
+          if (r.chargedHome && e.currency !== t.home) e.homeAmount = r.chargedHome;
+          if (r.items) e.notes = r.items;
+          readNote = useGem ? ' (read by Gemini)' : ' (read on-device)';
+        } catch (err) { readNote = ''; }
+      }
+    } catch (err) { console.warn('tg photo', err); readNote = ' (couldn’t download the photo)'; }
+  }
+  if (!(e.amount > 0)) { e.amount = 0; e.review = true; }
+  if (!e.title) e.title = catOf(e.category).name;
+  await saveExpense(e);
+  const n = e.split.ids.length;
+  const splitTxt = n === t.members.length ? (n > 1 ? `split ${n} ways` : '') : n === 1 ? `for ${tgN(t, e.split.ids[0])}` : `split between ${e.split.ids.map(id => tgN(t, id)).join(', ')}`;
+  const msg = e.review
+    ? `${hi}📎 Saved “${e.title}”${readNote} but I couldn’t find the amount. Reply with /undo and resend it with the amount, e.g. “/add 3200 ${e.title.toLowerCase()}”, or it’ll be fixed in the app.`
+    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}\nPaid by ${tgN(t, e.paidBy)}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n/undo to remove`;
+  await tgSay(m.chat.id, msg, m.message_id);
+  return 1;
+}
+async function syncTelegram({ manual = false } = {}) {
+  if (!(S.settings.tgToken || '').trim()) { if (manual) toast('Add a Telegram bot token in Settings first'); return; }
+  if (tgBusy) return; tgBusy = true;
+  let n = 0;
+  try {
+    for (let round = 0; round < 5; round++) {
+      const ups = await tgApi('getUpdates', { offset: S.settings.tgOffset || 0, timeout: 0, limit: 50, allowed_updates: ['message'] });
+      if (!ups.length) break;
+      for (const u of ups) {
+        try { n += await tgHandle(u) || 0; } catch (err) { console.error('tg update', err); }
+        S.settings.tgOffset = u.update_id + 1; await saveSettings();
+      }
+      if (ups.length < 50) break;
+    }
+    tgLast = Date.now(); S.settings.tgLastSync = tgLast; await saveSettings();
+    if (n) { rerender(); toast(`📨 ${n} update${n === 1 ? '' : 's'} from Telegram`); } else if (manual) { toast('Telegram: nothing new'); rerender(); }
+    else if (!sheets.length) { const s = $('#tgAgo'); if (s) s.textContent = 'just now'; }
+  } catch (err) { if (manual) toast('Telegram: ' + (err.message || err)); console.warn('tg sync', err); }
+  finally { tgBusy = false; }
+}
+function tgAgo() {
+  const t = S.settings.tgLastSync; if (!t) return 'not yet';
+  const s = (Date.now() - t) / 1000; if (s < 60) return 'just now'; if (s < 3600) return Math.round(s / 60) + ' min ago';
+  return new Date(t).toLocaleString('en-SG', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+}
+function telegramSheet(t) {
+  const has = (S.settings.tgToken || '').trim();
+  if (!has) {
+    const el = openSheet(`<h2><span>Telegram group</span></h2><p class="muted">Let trip members add expenses from a Telegram group chat. First, create your bot and add its token in Settings — it takes about two minutes.</p>
+      <div class="actions"><button class="btn ghost" id="c">Close</button><button class="btn" id="go">Set up bot</button></div>`);
+    $('#c', el).onclick = () => closeSheet(); $('#go', el).onclick = async () => { await closeSheetAndWait(); go('#/settings'); };
+    return;
+  }
+  if (t.tgChat) {
+    const el = openSheet(`<h2><span>Telegram group</span></h2>
+      <div class="card" style="padding:14px;margin-bottom:12px"><b>📨 Linked to “${esc(t.tgTitle || 'group')}”</b><p class="hint" style="margin:6px 0 0">Last synced ${esc(tgAgo())}. New messages are picked up whenever the app is open (Telegram keeps them for 24 hours).</p></div>
+      <div class="card" style="padding:12px 14px;font-size:13.5px;line-height:1.55;margin-bottom:12px"><b>What members can send</b><br>
+        <code>3200 ramen</code> — expense they paid, split with everyone<br><code>/add 45 taxi for me</code> — only for them<br><code>/add 120 dinner with Alex</code><br><code>/add 60 SGD hotel paid by Ben #hotel</code><br>📷 photo with caption <code>/add</code> — read automatically<br><code>/balance /summary /list /undo /join /help</code></div>
+      <div class="actions"><button class="btn danger" id="unlink">Unlink</button><button class="btn" id="sync">Sync now</button></div>`);
+    $('#sync', el).onclick = async () => { await closeSheetAndWait(); syncTelegram({ manual: true }); };
+    $('#unlink', el).onclick = async () => {
+      if (!await ask('Unlink group?', 'Expenses already added stay. New messages from the group will be ignored.', 'Unlink', true)) return;
+      delete t.tgChat; delete t.tgTitle; await saveTrip(t); await closeSheetAndWait(); rerender(); toast('Unlinked');
+    };
+    return;
+  }
+  if (!t.tgCode) { t.tgCode = tgCode(); saveTrip(t); }
+  const bot = S.settings.tgBotName ? '@' + S.settings.tgBotName : 'your bot';
+  const el = openSheet(`<h2><span>Link a Telegram group</span></h2>
+    <ol style="padding-left:20px;margin:0 0 14px;line-height:1.6">
+      <li>Create a Telegram group for the trip (or use an existing one) and add <b>${esc(bot)}</b> to it.</li>
+      <li>Send this message in the group:
+        <div class="card" style="display:flex;align-items:center;gap:10px;padding:10px 12px;margin:6px 0"><code style="flex:1;font-size:17px;font-weight:700">/link ${esc(t.tgCode)}</code><button class="btn ghost sm" id="copy">Copy</button></div></li>
+      <li>Come back and tap <b>Check now</b>.</li>
+    </ol>
+    <p class="hint">Tip: so the bot can see messages like “3200 ramen” without /add, send <code>/setprivacy</code> to @BotFather, pick your bot and choose <b>Disable</b> — do this before adding the bot to the group.</p>
+    <div class="actions"><button class="btn ghost" id="c">Close</button><button class="btn" id="chk">Check now</button></div>`);
+  $('#c', el).onclick = () => closeSheet();
+  $('#copy', el).onclick = async () => { try { await navigator.clipboard.writeText('/link ' + t.tgCode); toast('Copied'); } catch { toast('Copy failed — type it in'); } };
+  $('#chk', el).onclick = async () => {
+    const b = $('#chk', el); b.disabled = true; b.textContent = 'Checking…';
+    await syncTelegram();
+    b.disabled = false; b.textContent = 'Check now';
+    if (tripOf(t.id).tgChat) { await closeSheetAndWait(); rerender(); toast('✓ Linked to ' + (tripOf(t.id).tgTitle || 'the group')); }
+    else toast('Not linked yet — send the /link message in the group');
+  };
 }
 
 /* ---------- settings ---------- */
@@ -1447,6 +1738,19 @@ async function renderSettings() {
           <p class="hint">Get a free key at aistudio.google.com (Get API key) — no card needed. The free tier has daily limits, and Google may use what you send on the free tier (your receipt photos) to improve its products. The key stays on this phone and isn’t included in backups.</p>
         </div>
       </div>
+      <div class="sec">Telegram bot</div>
+      <div class="card" style="padding:14px">
+        <p class="hint" style="margin:0 2px 12px">Let trip members add expenses from a Telegram group. The app picks up their messages whenever it’s open — no server needed.</p>
+        <ol style="padding-left:20px;margin:0 0 12px;font-size:13.5px;line-height:1.55">
+          <li>In Telegram, message <b>@BotFather</b>, send <code>/newbot</code> and follow the steps.</li>
+          <li>Send <code>/setprivacy</code> to @BotFather, pick the bot, choose <b>Disable</b> (so it sees “3200 ramen” without /add).</li>
+          <li>Paste the token BotFather gave you below, then tap Test.</li>
+          <li>Open a trip ▸ ⋯ ▸ <b>Link a Telegram group</b>.</li>
+        </ol>
+        <label class="flabel">Bot token</label>
+        <div class="row2"><input class="inp" id="tk" type="password" autocomplete="off" placeholder="123456:ABC-…" value="${esc(S.settings.tgToken || '')}"><button class="btn ghost" id="tkTest" style="flex:none">Test</button></div>
+        <p class="hint" id="tkInfo">${S.settings.tgBotName ? `Connected to @${esc(S.settings.tgBotName)} · synced ${esc(tgAgo())}` : 'The token stays on this phone and isn’t included in backups.'}</p>
+      </div>
       <div class="sec">Your data</div>
       <div class="card menu">
         <button id="bk"><span>💾</span><div>Back up everything<br><small class="muted">Trips, expenses and receipt photos in one file</small></div></button>
@@ -1465,6 +1769,20 @@ async function renderSettings() {
   drawCats();
   $('#addCat').onclick = async () => { S.settings.categories.push({ id: uid(), name: 'New category', icon: '🏷️', color: '#14b8a6' }); await saveSettings(); drawCats(); const ins = $$('#cats .n'); ins[ins.length - 1].select(); };
   $('#bk').onclick = backup; $('#rs').onclick = restore;
+  const tkSave = async () => { const v = $('#tk').value.trim(); if (v !== (S.settings.tgToken || '')) { S.settings.tgToken = v; S.settings.tgBotName = ''; S.settings.tgOffset = 0; await saveSettings(); } };
+  $('#tk').onchange = async () => { await tkSave(); toast($('#tk').value.trim() ? 'Token saved — tap Test' : 'Token removed'); };
+  $('#tkTest').onclick = async () => {
+    await tkSave();
+    const b = $('#tkTest'); b.disabled = true; b.textContent = '…';
+    try {
+      const me = await tgApi('getMe');
+      await tgApi('deleteWebhook', { drop_pending_updates: false }).catch(() => {});
+      S.settings.tgBotName = me.username; await saveSettings();
+      $('#tkInfo').textContent = `Connected to @${me.username}. Now open a trip ▸ ⋯ ▸ Link a Telegram group.`;
+      toast('✓ Connected to @' + me.username);
+    } catch (e) { toast('✗ ' + (e.message || e)); }
+    b.disabled = false; b.textContent = 'Test';
+  };
   const drawEng = () => {
     const e = S.settings.ocrEngine === 'gemini' ? 'gemini' : 'device';
     $$('#engSeg button').forEach(b => b.classList.toggle('on', b.dataset.e === e));
@@ -1503,6 +1821,10 @@ async function renderSettings() {
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
     if (history.state && history.state.lvl) history.replaceState(null, '');
     render();
+    // Telegram: pull new messages now, every minute while open, and whenever the app comes back to the foreground
+    setTimeout(() => syncTelegram(), 800);
+    setInterval(() => { if (document.visibilityState === 'visible') syncTelegram(); }, 60000);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - tgLast > 15000) syncTelegram(); });
   } catch (e) {
     $('#app').innerHTML = `<div class="empty"><div class="big">⚠️</div><b>Couldn’t open the database</b><p>${esc(e && e.message || e)}</p></div>`;
   }

@@ -10,6 +10,7 @@ A personal, offline trip expense tracker for Android, like Splitwise but private
 - Receipt photos (camera or gallery) and PDF receipts attached to each expense
 - Optional travel buddies: paid-by, equal or exact splits, net balances, suggested settle-ups, recorded payments
 - Summary by category, by day and by person; search and category filter
+- Telegram bot: trip members post expenses ("3200 ramen", /add 45 taxi for me) or receipt photos in a group chat; the app pulls them in when opened and the bot replies with balances and summaries. No server needed. Set up in Settings ▸ Telegram bot, then trip ⋯ ▸ Link a Telegram group
 - CSV export per trip; full backup/restore (including receipt photos) in Settings
 - All data lives in a local database on the phone. Nothing is uploaded anywhere.
 

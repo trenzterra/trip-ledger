@@ -64,6 +64,9 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute
 .howto p{margin:6px 0}
 #pasteText{width:100%;min-height:150px;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);font-family:var(--mono);font-size:13px;margin-bottom:10px;outline:none;resize:vertical}
 #pasteText:focus{border-color:var(--ink)}
+.btn.dim{opacity:.45}
+.keyrow{display:flex;gap:8px}
+.keyrow input{flex:1}
 .filepick{position:relative;overflow:hidden}
 .filepick input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:200px}
 .links{display:flex;gap:16px;justify-content:center;flex-wrap:wrap}
@@ -192,7 +195,10 @@ body.kb{padding-bottom:75vh}
 <div class="wrap">
   <header class="top">
     <h1>Split<span>.</span></h1>
-    <button class="ghost" id="newBill">New bill</button>
+    <div class="row" style="gap:2px">
+      <button class="ghost" id="newBill">New bill</button>
+      <button class="ghost" id="settingsBtn" aria-label="Settings" style="padding:8px 10px"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+    </div>
   </header>
 
   <!-- STEP 1: RECEIPT -->
@@ -210,12 +216,7 @@ body.kb{padding-bottom:75vh}
         <button data-eng="gemini">Gemini</button>
         <button data-eng="paste">Paste text</button>
       </div>
-      <div id="geminiBox" style="display:none;width:100%;text-align:left">
-        <label class="field"><span>Gemini API key</span><input id="gemKey" type="password" autocomplete="off" placeholder="Paste your key"></label>
-        <label class="field"><span>Model</span><input id="gemModel" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-        <div class="muted small" style="margin:-4px 0 6px;line-height:1.45">Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a> (aistudio.google.com/apikey). It's saved only in this browser.
-          <span id="gemClaudeNote">Inside claude.ai the page isn't allowed to contact Google, so use Gemini from your own copy of this app.</span></div>
-      </div>
+      <div id="geminiBox" class="muted small" style="display:none">No Gemini key yet — <button class="link" data-settings style="padding:0">add it in Settings</button></div>
       <div id="pasteBox" style="display:none;width:100%;text-align:left">
         <details class="howto"><summary>How to copy the text</summary>
           <p><b>iPhone:</b> open the photo in Photos, tap the Live Text icon (bottom-right), then tap <b>Copy All</b>. Or press and hold on the text → <b>Select All</b> → <b>Copy</b>.</p>
@@ -435,12 +436,10 @@ function renderEngine() {
     if (b.dataset.eng === 'claude') b.style.display = engineChecked && !claudeOk ? 'none' : '';
   });
   $('#engine').style.gridTemplateColumns = engineChecked && !claudeOk ? '1fr 1fr' : '';
-  $('#gemClaudeNote').style.display = claudeOk ? '' : 'none';
   $('#scanBtn').style.display = paste ? 'none' : '';
   $('#pasteBox').style.display = paste ? '' : 'none';
-  $('#geminiBox').style.display = gem ? '' : 'none';
-  if (document.activeElement !== $('#gemKey')) $('#gemKey').value = G.key;
-  if (document.activeElement !== $('#gemModel')) $('#gemModel').value = G.model;
+  $('#geminiBox').style.display = gem && !G.key ? '' : 'none';
+  $('#scanBtn').classList.toggle('dim', gem && !G.key);
   $('#scanNote').textContent = paste
     ? 'Copy the text from your receipt photo with your phone, then paste it below.'
     : gem ? 'Your photo is sent to Google Gemini with your own API key. Items, quantities, service charge and GST are read automatically.'
@@ -629,6 +628,37 @@ function editItem(id) {
   else $('#cancelSheet').onclick = closeSheet;
 }
 
+function openSettings() {
+  openSheet(`<h3>Settings</h3>
+    <div style="font-weight:600;margin-bottom:8px">Gemini receipt reading</div>
+    <label class="field"><span>API key</span>
+      <div class="keyrow"><input id="gemKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key" value="${esc(G.key)}">
+      <button type="button" class="btn soft" id="gemShow" style="padding:10px 14px">Show</button></div></label>
+    <label class="field"><span>Model</span><input id="gemModel" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(G.model)}"></label>
+    <div class="muted small" style="line-height:1.45;margin:-2px 0 12px">Free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a>. Saved only on this device.${inClaude() ? ' Inside claude.ai Gemini can’t be reached — it works in the Android app.' : ''}</div>
+    <div id="gemTest" class="small" style="min-height:18px;margin-bottom:10px"></div>
+    <div class="acts">
+      <button type="button" class="btn soft" id="gemTestBtn">Test key</button>
+      <button type="button" class="btn dark" id="setDone">Done</button>
+    </div>`);
+  const save = () => { G.key = $('#gemKey').value.trim(); G.model = $('#gemModel').value.trim() || 'gemini-flash-latest'; saveG(); };
+  ['gemKey', 'gemModel'].forEach(id => $('#' + id).addEventListener('input', save));
+  $('#gemShow').onclick = () => { const k = $('#gemKey'); k.type = k.type === 'password' ? 'text' : 'password'; $('#gemShow').textContent = k.type === 'password' ? 'Show' : 'Hide'; };
+  $('#setDone').onclick = () => { save(); closeSheet(); if (G.key && S.engine !== 'claude') S.engine = 'gemini'; commit(); };
+  $('#gemTestBtn').onclick = async () => {
+    save();
+    const out = $('#gemTest');
+    if (!G.key) { out.innerHTML = '<span class="err">Paste a key first.</span>'; return; }
+    out.innerHTML = '<span class="muted">Checking…</span>';
+    try {
+      const r = await httpJSON('GET', `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gemModel())}`, { 'x-goog-api-key': G.key });
+      out.innerHTML = r.ok ? `<span style="color:var(--ok)">✓ Key works — ${esc(r.data.displayName || gemModel())} is ready.</span>`
+        : `<span class="err">${esc((r.data.error && r.data.error.message) || 'HTTP ' + r.status)}</span>`;
+    } catch (e) {
+      out.innerHTML = `<span class="err">${inClaude() ? 'Can’t reach Google from inside claude.ai — test it in the Android app.' : 'Couldn’t connect: ' + esc(e.message || '')}</span>`;
+    }
+  };
+}
 function confirmSheet(title, msg, okLabel, onOk) {
   openSheet(`<h3>${title}</h3><p class="muted" style="margin:0 0 16px">${msg}</p>
     <div class="acts"><button class="btn soft" id="cNo">Cancel</button><button class="btn primary" id="cYes">${okLabel}</button></div>`);
@@ -704,8 +734,8 @@ async function scan(file) {
     const msg = e && e.code === 'not_granted' ? 'Permission to read the receipt wasn’t granted.'
       : e && e.code === 'unavailable' ? 'Claude reading isn’t available in this view — use Paste text or add items manually.'
       : e && e.code === 'rate_limited' ? 'Too many scans just now — wait a moment and try again.'
-      : e && e.code === 'no_key' ? 'Add your Gemini API key first.'
-      : e && e.code === 'blocked' ? 'Couldn’t reach Gemini. Inside claude.ai the page isn’t allowed to contact Google — open your own copy of this app (the downloaded file) to use Gemini, or use Claude / Paste text here.'
+      : e && e.code === 'no_key' ? 'Add your Gemini API key in Settings (⚙ at the top) first.'
+      : e && e.code === 'net' ? (inClaude() ? 'Couldn’t reach Gemini — inside claude.ai the page isn’t allowed to contact Google. Use the Android app or your own copy for Gemini.' : 'Couldn’t connect to Gemini — check your internet connection. (' + esc(e.message) + ')')
       : e && e.code === 'gemini' ? 'Gemini: ' + esc(e.message)
       : 'Couldn’t read that receipt. Try a sharper, flatter photo, or add items manually.';
     show(`<div class="err">${msg}</div>`);
@@ -716,20 +746,36 @@ async function scan(file) {
 function blobToBase64(blob) {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(blob); });
 }
+const inClaude = () => !!(sampleFn && imagesOk);
+const nativeHttp = () => { const C = window.Capacitor; return C && C.isNativePlatform && C.isNativePlatform() && C.Plugins && C.Plugins.CapacitorHttp; };
+// In the Android app, go through the phone's native networking (no browser CORS rules);
+// in a browser, plain fetch.
+async function httpJSON(method, url, headers, body) {
+  const CH = nativeHttp();
+  if (CH) {
+    let r;
+    try { r = await CH.request({ method, url, headers, data: body, connectTimeout: 20000, readTimeout: 120000 }); }
+    catch (e) { throw { code: 'net', message: (e && e.message) || String(e) }; }
+    let data = r.data;
+    if (typeof data === 'string') { try { data = JSON.parse(data); } catch (_) { data = { raw: data }; } }
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, data: data || {} };
+  }
+  let res;
+  try { res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined }); }
+  catch (e) { throw { code: 'net', message: (e && e.message) || String(e) }; }
+  return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+}
+const gemModel = () => (G.model || 'gemini-flash-latest').trim().replace(/^models\//, '');
 async function geminiRead(blob) {
   if (!G.key.trim()) throw { code: 'no_key' };
-  const model = (G.model || 'gemini-flash-latest').trim().replace(/^models\//, '');
+  const model = gemModel();
   const body = {
     contents: [{ role: 'user', parts: [{ text: PROMPT }, { inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }] }],
     generationConfig: { temperature: 0, responseMimeType: 'application/json' },
   };
-  let res;
-  try {
-    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': G.key.trim() }, body: JSON.stringify(body),
-    });
-  } catch (e) { throw { code: 'blocked' }; }
-  const j = await res.json().catch(() => ({}));
+  const res = await httpJSON('POST', `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    { 'Content-Type': 'application/json', 'x-goog-api-key': G.key.trim() }, body);
+  const j = res.data;
   if (!res.ok) {
     const m = (j.error && j.error.message) || ('HTTP ' + res.status);
     throw { code: 'gemini', message: res.status === 429 ? 'free-tier limit reached — wait a minute (or until tomorrow) and try again.' : m };
@@ -844,6 +890,7 @@ document.addEventListener('click', e => {
   const t = e.target.closest('button,[data-edit]'); if (!t) return;
   const d = t.dataset;
   if (d.go) return go(d.go);
+  if (d.settings !== undefined) return openSettings();
   if (d.eng) { S.engine = d.eng; save(); return renderEngine(); }
   if (d.split) { e.stopPropagation(); return splitItemById(d.split); }
   if (d.add !== undefined) return editItem(null);
@@ -867,8 +914,7 @@ document.addEventListener('click', e => {
 });
 $('#demoBtn').onclick = loadDemo;
 $('#pasteGo').onclick = readPasted;
-$('#gemKey').addEventListener('input', e => { G.key = e.target.value.trim(); saveG(); });
-$('#gemModel').addEventListener('input', e => { G.model = e.target.value.trim(); saveG(); });
+$('#settingsBtn').onclick = openSettings;
 $('#addItemBtn').onclick = () => editItem(null);
 $('#newBill').onclick = () => confirmSheet('Start a new bill?', 'This clears the items. People are kept so you can reuse them.', 'Clear items', () => {
   const people = S.people; S = fresh(); S.people = people; $('#scanStatus').innerHTML = ''; commit();

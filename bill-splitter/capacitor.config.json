@@ -3,6 +3,12 @@
   "appName": "Bill Splitter",
   "webDir": "www",
   "plugins": {
-    "SystemBars": { "insetsHandling": "css", "initialViewportFitValueHint": "cover" }
+    "SystemBars": {
+      "insetsHandling": "css",
+      "initialViewportFitValueHint": "cover"
+    },
+    "CapacitorHttp": {
+      "enabled": true
+    }
   }
 }

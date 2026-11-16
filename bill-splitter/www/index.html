@@ -635,6 +635,10 @@ function openSettings() {
       <div class="keyrow"><input id="gemKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your key" value="${esc(G.key)}">
       <button type="button" class="btn soft" id="gemShow" style="padding:10px 14px">Show</button></div></label>
     <label class="field"><span>Model</span><input id="gemModel" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(G.model)}"></label>
+    <div class="chips" style="margin:-4px 0 12px">
+      <button type="button" class="chip" data-model="gemini-flash-latest">Flash · accurate</button>
+      <button type="button" class="chip" data-model="gemini-flash-lite-latest">Flash-Lite · fastest</button>
+    </div>
     <div class="muted small" style="line-height:1.45;margin:-2px 0 12px">Free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a>. Saved only on this device.${inClaude() ? ' Inside claude.ai Gemini can’t be reached — it works in the Android app.' : ''}</div>
     <div id="gemTest" class="small" style="min-height:18px;margin-bottom:10px"></div>
     <div class="acts">
@@ -643,6 +647,7 @@ function openSettings() {
     </div>`);
   const save = () => { G.key = $('#gemKey').value.trim(); G.model = $('#gemModel').value.trim() || 'gemini-flash-latest'; saveG(); };
   ['gemKey', 'gemModel'].forEach(id => $('#' + id).addEventListener('input', save));
+  document.querySelectorAll('[data-model]').forEach(b => b.onclick = () => { $('#gemModel').value = b.dataset.model; save(); $('#gemTest').innerHTML = ''; });
   $('#gemShow').onclick = () => { const k = $('#gemKey'); k.type = k.type === 'password' ? 'text' : 'password'; $('#gemShow').textContent = k.type === 'password' ? 'Show' : 'Hide'; };
   $('#setDone').onclick = () => { save(); closeSheet(); if (G.key && S.engine !== 'claude') S.engine = 'gemini'; commit(); };
   $('#gemTestBtn').onclick = async () => {
@@ -680,10 +685,10 @@ const ready = (async () => {
   if (S.step === 'receipt') renderEngine();
 })();
 
-async function shrink(file) {
+async function shrink(file, max = 1800) {
   try {
     const bmp = await createImageBitmap(file);
-    const max = 1800, k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
     const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
     cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
     return await new Promise(r => cv.toBlob(b => r(b || file), 'image/jpeg', 0.88));
@@ -711,9 +716,10 @@ async function scan(file) {
   const url = URL.createObjectURL(file);
   const show = (inner) => st.innerHTML = `<div class="scan-status"><img src="${url}" alt="">${inner}</div>`;
   show(`<div class="spin"></div><div id="scanMsg">Reading receipt…<div class="muted small">This takes a few seconds</div></div>`);
+  const t0 = performance.now();
   try {
     let data;
-    if (S.engine === 'gemini') data = await geminiRead(await shrink(file));
+    if (S.engine === 'gemini') data = await geminiRead(await shrink(file, 1600));
     else {
       await ready;
       if (!sampleFn || !imagesOk) throw { code: 'unavailable' };
@@ -728,7 +734,8 @@ async function scan(file) {
     const n = (data.items || []).length;
     if (!n) throw { code: 'empty' };
     applyParsed(data);
-    show(`<div>✓ Found ${n} line${n === 1 ? '' : 's'}. <span class="muted small">Tap any item to fix it.</span></div>`);
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    show(`<div>✓ Found ${n} line${n === 1 ? '' : 's'} in ${secs}s. <span class="muted small">Tap any item to fix it.</span></div>`);
   } catch (e) {
     console.error(e);
     const msg = e && e.code === 'not_granted' ? 'Permission to read the receipt wasn’t granted.'
@@ -769,12 +776,24 @@ const gemModel = () => (G.model || 'gemini-flash-latest').trim().replace(/^model
 async function geminiRead(blob) {
   if (!G.key.trim()) throw { code: 'no_key' };
   const model = gemModel();
-  const body = {
-    contents: [{ role: 'user', parts: [{ text: PROMPT }, { inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }] }],
-    generationConfig: { temperature: 0, responseMimeType: 'application/json' },
-  };
-  const res = await httpJSON('POST', `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-    { 'Content-Type': 'application/json', 'x-goog-api-key': G.key.trim() }, body);
+  const contents = [{ role: 'user', parts: [{ text: PROMPT }, { inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }] }];
+  // Reading a receipt needs no "thinking"; switching it off is most of the speed-up.
+  // Gemini 3.x uses thinkingLevel, 2.5 uses thinkingBudget; try in that order and remember what worked.
+  const modes = { level: { thinkingLevel: 'minimal' }, budget: { thinkingBudget: 0 }, none: null };
+  G.think = G.think || {};
+  let order = ['level', 'budget', 'none'];
+  if (G.think[model]) order = [G.think[model], ...order.filter(m => m !== G.think[model])];
+  let res;
+  for (const m of order) {
+    const generationConfig = { temperature: 0, responseMimeType: 'application/json' };
+    if (modes[m]) generationConfig.thinkingConfig = modes[m];
+    res = await httpJSON('POST', `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      { 'Content-Type': 'application/json', 'x-goog-api-key': G.key.trim() }, { contents, generationConfig });
+    const msg = (res.data && res.data.error && res.data.error.message) || '';
+    if (res.status === 400 && /think/i.test(msg)) continue;
+    if (res.ok && G.think[model] !== m) { G.think[model] = m; saveG(); }
+    break;
+  }
   const j = res.data;
   if (!res.ok) {
     const m = (j.error && j.error.message) || ('HTTP ' + res.status);

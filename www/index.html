@@ -52,6 +52,10 @@ input,select,textarea{font:inherit;color:var(--ink)}
 #snack.show{opacity:1;transform:none;pointer-events:auto}
 #snack span{flex:1}
 #snack button{color:var(--accent);font-weight:700;padding:10px 14px;border-radius:10px;filter:brightness(1.4)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.spin{display:inline-block;width:15px;height:15px;border:2.5px solid var(--accent-soft);border-top-color:var(--accent);border-radius:99px;animation:spin .8s linear infinite;vertical-align:-3px;margin-right:8px}
+.scanstat{border:1.5px solid var(--accent)!important}
+.scanstat .steps{color:var(--muted);font-size:12.5px;margin-top:4px}
 .swipehint{text-align:center;font-size:12px;color:var(--muted);margin:14px 0 0}
 .trip .em{font-size:28px;width:52px;height:52px;border-radius:14px;background:var(--accent-soft);display:grid;place-items:center;flex:none}
 .trip .mid{flex:1;min-width:0}
@@ -305,7 +309,11 @@ function homeAmt(e, t) {
   if (e.currency === t.home) return round2(e.amount);
   return round2(e.amount * rateFor(e, t));
 }
-const fetchT = (url, ms = 7000, opts = {}) => { const c = new AbortController(); const id = setTimeout(() => c.abort(), ms); return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(id)); };
+const fetchT = (url, ms = 7000, opts = {}) => {
+  const c = new AbortController(); const id = setTimeout(() => c.abort(), ms);
+  if (opts.signal) { if (opts.signal.aborted) c.abort(); else opts.signal.addEventListener('abort', () => c.abort()); }
+  return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(id));
+};
 // Free daily rates (fawazahmed0 currency-api); historical by date, falls back a few days and then to latest.
 async function fetchRate(from, to, date) {
   const f = from.toLowerCase(), tt = to.toLowerCase();
@@ -829,14 +837,14 @@ function ratesSheet(t) {
 }
 
 /* ---------- receipts ---------- */
-async function compressImage(file, max = 1800, force = false) {
+async function compressImage(file, max = 1800, force = false, quality = 0.82) {
   if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
   try {
     const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
     const s = Math.min(1, max / Math.max(bmp.width, bmp.height));
     const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
     c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.82));
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', quality));
     return blob && (force || blob.size < file.size) ? blob : file;
   } catch { return file; }
 }
@@ -997,11 +1005,13 @@ function parseReceipt(res, t) {
 }
 /* ---------- receipt reading with Google Gemini (optional, free API key) ---------- */
 const GEMINI_MODELS = [['gemini-flash-latest', 'Gemini Flash (latest) — most accurate'], ['gemini-flash-lite-latest', 'Gemini Flash-Lite (latest) — fastest, higher free limits']];
-async function geminiCall(model, body, ms = 60000) {
+const GEMINI_SIZES = [['auto', 'Auto — 1024 px (fast, recommended)', 1024, 0.8], ['768', 'Small — 768 px (fastest)', 768, 0.78], ['1280', 'Medium — 1280 px', 1280, 0.85], ['1600', 'Large — 1600 px (small print)', 1600, 0.88], ['original', 'Original photo (slowest)', 0, 0]];
+const GEMINI_THINKING = [['default', 'Model default'], ['minimal', 'Minimal — fastest'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High — most careful, slowest']];
+async function geminiCall(model, body, ms = 60000, signal) {
   const key = (S.settings.geminiKey || '').trim();
   if (!key) throw new Error('Add your Gemini API key in Settings');
   const r = await fetchT(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, ms, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body), signal });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const msg = (j.error && j.error.message) || ('HTTP ' + r.status);
@@ -1013,8 +1023,11 @@ async function geminiCall(model, body, ms = 60000) {
   return j;
 }
 const geminiText = j => ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
-async function geminiReceipt(file, t) {
-  const img = await compressImage(file, 1600, true);
+async function geminiReceipt(file, t, status = () => {}, signal) {
+  status('Preparing photo…');
+  const size = GEMINI_SIZES.find(x => x[0] === (S.settings.geminiSize || 'auto')) || GEMINI_SIZES[0];
+  const img = size[2] ? await compressImage(file, size[2], true, size[3]) : file;
+  const kb = Math.max(1, Math.round(img.size / 1024));
   const cats = S.settings.categories.map(c => c.id);
   const schema = { type: 'OBJECT', properties: {
     merchant: { type: 'STRING', description: 'Shop / business name as printed. If not in English, add an English name or transliteration in brackets.' },
@@ -1026,10 +1039,25 @@ async function geminiReceipt(file, t) {
     items: { type: 'ARRAY', description: 'Main line items, names in short English.', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, amount: { type: 'NUMBER' } }, required: ['name'] } },
   }, required: ['merchant', 'total', 'currency', 'date', 'category'] };
   const prompt = `Read this receipt from a trip for an expense tracker. Trip currency: ${t.currency}. Home currency: ${t.home}.${t.start ? ` Trip dates: ${t.start} to ${t.end || t.start}.` : ''} Categories: ${cats.map(id => `${id} (${catOf(id).name})`).join(', ')}. Be precise with numbers and never guess a total that isn't on the receipt.`;
-  const j = await geminiCall(S.settings.geminiModel || 'gemini-flash-latest', {
+  const body = {
     contents: [{ role: 'user', parts: [{ inline_data: { mime_type: img.type || 'image/jpeg', data: await blobToB64(img) } }, { text: prompt }] }],
     generationConfig: { responseMimeType: 'application/json', responseSchema: schema },
-  });
+  };
+  const think = S.settings.geminiThinking || 'default';
+  if (think !== 'default') body.generationConfig.thinkingConfig = { thinkingLevel: think };
+  const model = S.settings.geminiModel || 'gemini-flash-latest';
+  status(`Sending ${kb} KB photo to Gemini…`, { kb });
+  const readingT = setTimeout(() => status('Waiting for Gemini’s answer…'), Math.min(2500, 400 + kb * 4));
+  let j;
+  try { j = await geminiCall(model, body, 90000, signal); }
+  catch (e) {
+    // some models don't accept a reasoning level: retry once without it
+    if (body.generationConfig.thinkingConfig && /thinking/i.test(e.message || '')) { delete body.generationConfig.thinkingConfig; status('Retrying without the reasoning setting…', { kb }); j = await geminiCall(model, body, 90000, signal); }
+    else { clearTimeout(readingT); throw e; }
+  }
+  clearTimeout(readingT);
+  status('Filling in the details…');
+  const meta = { kb, tokens: j.usageMetadata && j.usageMetadata.totalTokenCount };
   const txt = geminiText(j);
   let d = null; try { d = JSON.parse(txt); } catch { const m = txt.match(/\{[\s\S]*\}/); try { d = m ? JSON.parse(m[0]) : null; } catch {} }
   if (!d) throw new Error((j.promptFeedback && j.promptFeedback.blockReason) ? 'Gemini declined to read this image' : 'Gemini didn’t return receipt details');
@@ -1042,6 +1070,7 @@ async function geminiReceipt(file, t) {
     chargedHome: +d.charged_home > 0 ? round2(+d.charged_home) : null,
     items: items.map(i => i.name + (+i.amount > 0 ? ' ' + fmt(+i.amount, cur) : '')).join(', '),
     text: [d.merchant, d.date, ...items.map(i => `${i.name}  ${i.amount ?? ''}`), `TOTAL ${d.total} ${cur}`, +d.charged_home > 0 ? `Charged ${d.charged_home} ${t.home}` : ''].filter(Boolean).join('\n'),
+    meta,
   };
 }
 async function openReceipt(blob, name) {
@@ -1086,7 +1115,7 @@ function expenseSheet(t, exp) {
     <div class="field"><label>Receipts</label><div class="rcpts" id="rc"></div></div>
     <div class="field"><label>Notes</label><textarea class="inp" id="en" placeholder="Optional">${esc(f.notes)}</textarea></div>
     <div class="actions">${isNew ? '<button class="btn ghost" id="cancel">Cancel</button>' : '<button class="btn danger" id="del">Delete</button>'}<button class="btn" id="save">Save</button></div>`,
-    { onClose: () => urls.forEach(u => URL.revokeObjectURL(u)) });
+    { onClose: () => { urls.forEach(u => URL.revokeObjectURL(u)); if (reading) reading.ctrl.abort(); } });
 
   const amtEl = $('#ea', el);
   if (f.rate === undefined) f.rate = '';
@@ -1206,11 +1235,44 @@ function expenseSheet(t, exp) {
   const scanMsg = html => { $('#scanMsg', el).innerHTML = html ? `<div class="card" style="padding:10px 12px;margin:-6px 0 14px;font-size:13.5px">${html}</div>` : ''; };
   let lastScan = null;
   const engine = () => S.settings.ocrEngine === 'gemini' && (S.settings.geminiKey || '').trim() ? 'gemini' : 'device';
+  let reading = null;
+  const setScanBusy = busy => ['#scanCam', '#scanGal'].forEach(q => { const b = $(q, el); if (b) b.disabled = busy; });
   const readWith = async (file, eng) => {
-    scanMsg(eng === 'gemini' ? '⏳ Asking Gemini to read the receipt…' : '⏳ Reading receipt…');
+    if (reading) reading.ctrl.abort();
+    const ctrl = new AbortController(), t0 = Date.now();
+    const st = { step: eng === 'gemini' ? 'Preparing photo…' : 'Reading text on the phone…', kb: 0 };
+    reading = { ctrl }; let done = false;
+    const who = eng === 'gemini' ? `Gemini${S.settings.geminiModel === 'gemini-flash-lite-latest' ? ' Flash-Lite' : ''}` : 'On-device reader';
+    const paint = () => {
+      if (done || (reading && reading.ctrl !== ctrl)) return;
+      const secs = ((Date.now() - t0) / 1000).toFixed(0);
+      const detail = eng === 'gemini' ? [st.kb ? `${st.kb} KB photo` : '', (S.settings.geminiThinking || 'default') !== 'default' ? `reasoning: ${S.settings.geminiThinking}` : ''].filter(Boolean).join(' · ') : 'offline';
+      $('#scanMsg', el).innerHTML = `<div class="card scanstat" style="padding:10px 12px;margin:-6px 0 14px;font-size:13.5px">
+        <div><span class="spin"></span><b>${esc(who)} is reading the receipt</b> · ${secs}s
+          <a href="#" id="scanStop" style="float:right;color:var(--danger);font-weight:600;text-decoration:none">Cancel</a></div>
+        <div class="steps">${esc(st.step)}${detail ? ' · ' + esc(detail) : ''}</div></div>`;
+      $('#scanStop', el).onclick = ev => { ev.preventDefault(); ctrl.abort(); };
+    };
+    const status = (step, extra = {}) => { st.step = step; Object.assign(st, extra); paint(); };
+    paint(); setScanBusy(true);
+    const tick = setInterval(paint, 1000);
+    el.scrollTo({ top: 0, behavior: 'smooth' });
     let r;
-    try { r = eng === 'gemini' ? await geminiReceipt(file, t) : parseReceipt(await runOCR(file, t), t); }
-    catch (e) { scanMsg(`Receipt attached, but it couldn’t be read: ${esc(e && e.message || e)}${otherLink(eng)}`); bindOther(eng); return; }
+    try {
+      if (eng === 'gemini') r = await geminiReceipt(file, t, status, ctrl.signal);
+      else r = parseReceipt(await runOCR(file, t), t);
+      if (ctrl.signal.aborted) throw new DOMException('aborted', 'AbortError');
+    }
+    catch (e) {
+      done = true; clearInterval(tick); setScanBusy(false); if (reading && reading.ctrl === ctrl) reading = null;
+      const aborted = ctrl.signal.aborted;
+      scanMsg(aborted ? `Stopped reading. The receipt is still attached.${otherLink(eng)}${eng === 'gemini' ? ' · <a href="#" id="again" style="color:var(--accent);font-weight:600;text-decoration:none">Try again</a>' : ''}`
+        : `Receipt attached, but it couldn’t be read: ${esc(e && e.message || e)}${otherLink(eng)}`);
+      bindOther(eng); const ag = $('#again', el); if (ag) ag.onclick = ev => { ev.preventDefault(); readWith(file, eng); };
+      return;
+    }
+    done = true; clearInterval(tick); setScanBusy(false); if (reading && reading.ctrl === ctrl) reading = null;
+    const took = ((Date.now() - t0) / 1000).toFixed(1);
     const got = [];
     if (r.currency !== f.currency && (r.currency === t.home || r.currency === t.currency)) { f.currency = r.currency; drawCur(); got.push(r.currency); }
     if (r.amount) { amtEl.value = r.amount; got.push('amount'); }
@@ -1221,7 +1283,8 @@ function expenseSheet(t, exp) {
     if (r.items && (!$('#en', el).value.trim() || lastScan.filledNotes === $('#en', el).value)) { $('#en', el).value = r.items; lastScan.filledNotes = r.items; got.push('items'); }
     drawAdv(); drawConvLine(); drawSplit();
     const note = r.how === 'largest' ? ' Couldn’t spot a “total” line, so I used the largest amount.' : '';
-    scanMsg((got.length ? `✓ ${eng === 'gemini' ? 'Gemini filled' : 'Filled'} ${got.join(', ')}. Please check before saving.${note}` : 'Couldn’t find details on this receipt — it’s attached, fill in the rest manually.')
+    const timing = ` <span class="muted" style="font-size:12px">(${took}s${r.meta ? ` · ${r.meta.kb} KB` : ''})</span>`;
+    scanMsg((got.length ? `✓ ${eng === 'gemini' ? 'Gemini filled' : 'Filled'} ${got.join(', ')}. Please check before saving.${note}${timing}` : `Couldn’t find details on this receipt — it’s attached, fill in the rest manually.${timing}`)
       + ` <a href="#" id="ocrText" style="color:var(--accent);font-weight:600;text-decoration:none">Show text</a>${otherLink(eng)}<pre id="ocrPre" style="display:none;white-space:pre-wrap;font-size:12px;max-height:200px;overflow:auto;margin:8px 0 0">${esc(r.text)}</pre>`);
     $('#ocrText', el).onclick = ev => { ev.preventDefault(); const p = $('#ocrPre', el); p.style.display = p.style.display === 'none' ? 'block' : 'none'; };
     bindOther(eng);
@@ -1375,6 +1438,12 @@ async function renderSettings() {
           <div class="row2"><input class="inp" id="gk" type="password" autocomplete="off" placeholder="AIza…" value="${esc(S.settings.geminiKey || '')}"><button class="btn ghost" id="gkTest" style="flex:none">Test</button></div>
           <label class="flabel" style="margin-top:12px">Model</label>
           <select class="inp" id="gm">${GEMINI_MODELS.map(([id, n]) => `<option value="${id}" ${(S.settings.geminiModel || 'gemini-flash-latest') === id ? 'selected' : ''}>${n}</option>`).join('')}</select>
+          <label class="flabel" style="margin-top:12px">Photo size sent</label>
+          <select class="inp" id="gs">${GEMINI_SIZES.map(([id, n]) => `<option value="${id}" ${(S.settings.geminiSize || 'auto') === id ? 'selected' : ''}>${n}</option>`).join('')}</select>
+          <p class="hint">Smaller photos upload and read faster and use less of the free quota. Go larger only if long receipts with tiny print come back wrong. The photo saved with the expense isn’t affected.</p>
+          <label class="flabel" style="margin-top:12px">Reasoning</label>
+          <select class="inp" id="gt">${GEMINI_THINKING.map(([id, n]) => `<option value="${id}" ${(S.settings.geminiThinking || 'default') === id ? 'selected' : ''}>${n}</option>`).join('')}</select>
+          <p class="hint">How much Gemini “thinks” before answering. Minimal or Low is usually plenty for receipts and is much faster; use High for messy or handwritten ones.</p>
           <p class="hint">Get a free key at aistudio.google.com (Get API key) — no card needed. The free tier has daily limits, and Google may use what you send on the free tier (your receipt photos) to improve its products. The key stays on this phone and isn’t included in backups.</p>
         </div>
       </div>
@@ -1409,6 +1478,8 @@ async function renderSettings() {
   });
   $('#gk').onchange = async () => { S.settings.geminiKey = $('#gk').value.trim(); await saveSettings(); toast(S.settings.geminiKey ? 'Key saved' : 'Key removed'); };
   $('#gm').onchange = async () => { S.settings.geminiModel = $('#gm').value; await saveSettings(); toast('Saved'); };
+  $('#gs').onchange = async () => { S.settings.geminiSize = $('#gs').value; await saveSettings(); toast('Saved'); };
+  $('#gt').onchange = async () => { S.settings.geminiThinking = $('#gt').value; await saveSettings(); toast('Saved'); };
   $('#gkTest').onclick = async () => {
     S.settings.geminiKey = $('#gk').value.trim(); await saveSettings();
     const b = $('#gkTest'); b.disabled = true; b.textContent = '…';

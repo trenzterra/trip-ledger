@@ -639,6 +639,22 @@ function openSettings() {
       <button type="button" class="chip" data-model="gemini-flash-latest">Flash · accurate</button>
       <button type="button" class="chip" data-model="gemini-flash-lite-latest">Flash-Lite · fastest</button>
     </div>
+    <div class="field"><span>Thinking</span>
+      <div class="chips" id="optThink">
+        <button type="button" class="chip" data-v="off">Off · fastest</button>
+        <button type="button" class="chip" data-v="low">Low</button>
+        <button type="button" class="chip" data-v="default">Model default · slowest</button>
+      </div>
+      <div class="muted small" style="margin-top:6px">Turn up only if long or messy receipts come out wrong.</div>
+    </div>
+    <div class="field"><span>Photo size sent</span>
+      <div class="chips" id="optImg">
+        <button type="button" class="chip" data-v="1024">Small · 1024px</button>
+        <button type="button" class="chip" data-v="1600">Medium · 1600px</button>
+        <button type="button" class="chip" data-v="2400">Large · 2400px</button>
+      </div>
+      <div class="muted small" style="margin-top:6px">Smaller uploads faster; larger helps with long receipts or tiny print.</div>
+    </div>
     <div class="muted small" style="line-height:1.45;margin:-2px 0 12px">Free key from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a>. Saved only on this device.${inClaude() ? ' Inside claude.ai Gemini can’t be reached — it works in the Android app.' : ''}</div>
     <div id="gemTest" class="small" style="min-height:18px;margin-bottom:10px"></div>
     <div class="acts">
@@ -647,6 +663,12 @@ function openSettings() {
     </div>`);
   const save = () => { G.key = $('#gemKey').value.trim(); G.model = $('#gemModel').value.trim() || 'gemini-flash-latest'; saveG(); };
   ['gemKey', 'gemModel'].forEach(id => $('#' + id).addEventListener('input', save));
+  const opt = (id, key, def) => {
+    const paint = () => document.querySelectorAll('#' + id + ' .chip').forEach(b => { const on = b.dataset.v === String(G[key] || def); b.classList.toggle('on', on); b.classList.toggle('all', on); });
+    document.querySelectorAll('#' + id + ' .chip').forEach(b => b.onclick = () => { G[key] = b.dataset.v; saveG(); paint(); });
+    paint();
+  };
+  opt('optThink', 'thinking', 'off'); opt('optImg', 'imgMax', '1600');
   document.querySelectorAll('[data-model]').forEach(b => b.onclick = () => { $('#gemModel').value = b.dataset.model; save(); $('#gemTest').innerHTML = ''; });
   $('#gemShow').onclick = () => { const k = $('#gemKey'); k.type = k.type === 'password' ? 'text' : 'password'; $('#gemShow').textContent = k.type === 'password' ? 'Show' : 'Hide'; };
   $('#setDone').onclick = () => { save(); closeSheet(); if (G.key && S.engine !== 'claude') S.engine = 'gemini'; commit(); };
@@ -719,7 +741,7 @@ async function scan(file) {
   const t0 = performance.now();
   try {
     let data;
-    if (S.engine === 'gemini') data = await geminiRead(await shrink(file, 1600));
+    if (S.engine === 'gemini') data = await geminiRead(await shrink(file, +G.imgMax || 1600));
     else {
       await ready;
       if (!sampleFn || !imagesOk) throw { code: 'unavailable' };
@@ -779,10 +801,12 @@ async function geminiRead(blob) {
   const contents = [{ role: 'user', parts: [{ text: PROMPT }, { inline_data: { mime_type: blob.type || 'image/jpeg', data: await blobToBase64(blob) } }] }];
   // Reading a receipt needs no "thinking"; switching it off is most of the speed-up.
   // Gemini 3.x uses thinkingLevel, 2.5 uses thinkingBudget; try in that order and remember what worked.
-  const modes = { level: { thinkingLevel: 'minimal' }, budget: { thinkingBudget: 0 }, none: null };
+  const t = G.thinking || 'off';
+  const modes = t === 'low' ? { level: { thinkingLevel: 'low' }, budget: { thinkingBudget: 1024 }, none: null }
+                            : { level: { thinkingLevel: 'minimal' }, budget: { thinkingBudget: 0 }, none: null };
   G.think = G.think || {};
-  let order = ['level', 'budget', 'none'];
-  if (G.think[model]) order = [G.think[model], ...order.filter(m => m !== G.think[model])];
+  let order = t === 'default' ? ['none'] : ['level', 'budget', 'none'];
+  if (t !== 'default' && G.think[model]) order = [G.think[model], ...order.filter(m => m !== G.think[model])];
   let res;
   for (const m of order) {
     const generationConfig = { temperature: 0, responseMimeType: 'application/json' };
@@ -791,7 +815,7 @@ async function geminiRead(blob) {
       { 'Content-Type': 'application/json', 'x-goog-api-key': G.key.trim() }, { contents, generationConfig });
     const msg = (res.data && res.data.error && res.data.error.message) || '';
     if (res.status === 400 && /think/i.test(msg)) continue;
-    if (res.ok && G.think[model] !== m) { G.think[model] = m; saveG(); }
+    if (res.ok && m !== 'none' && G.think[model] !== m) { G.think[model] = m; saveG(); }
     break;
   }
   const j = res.data;

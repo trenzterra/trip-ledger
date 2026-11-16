@@ -634,6 +634,7 @@ function renderTrip(t) {
     ...(tripCurs(t).length ? [{ icon: '💱', label: 'Exchange rates', run: () => ratesSheet(t) }] : []),
     { icon: '📨', label: t.tgChat ? 'Telegram group (linked)' : 'Link a Telegram group', run: () => telegramSheet(t) },
     ...(multi ? [{ icon: '🤝', label: 'Record a payment', run: () => paymentSheet(t) }] : []),
+    { icon: '📤', label: 'Share summary', run: () => summarySheet(t) },
     { icon: '📄', label: 'Export CSV', run: () => exportCSV(t) },
     { icon: '🗑️', label: 'Delete trip', danger: true, run: async () => {
       if (await ask('Delete trip?', `"${t.name}" and all its expenses and receipts will be permanently deleted.`, 'Delete', true)) {
@@ -719,6 +720,7 @@ function renderSummary(t, body) {
     people = `<div class="sec">By person</div><div class="card">${t.members.map(m => `<div class="kv"><b>${esc(m.name)}</b><div style="text-align:right"><div>share ${fmt(owe[m.id], t.home)}</div><small class="muted">paid ${fmt(paid[m.id], t.home)}</small></div></div>`).join('')}</div>`;
   }
   body.innerHTML = `
+    <button class="btn ghost" id="shareSum" style="width:100%;margin-bottom:4px">📤 Share summary${t.tgChat ? ' · post to group' : ''}</button>
     <div class="sec">By category</div>
     <div class="card">${cats.map(([id, v]) => { const c = catOf(id); return `<div class="catrow"><div class="top"><span>${c.icon} ${esc(c.name)}</span><span><b>${fmt(v, t.home)}</b> <small class="muted">${Math.round(v / total * 100)}%</small></span></div><div class="bar"><i style="width:${v / cats[0][1] * 100}%;background:${c.color}"></i></div></div>`; }).join('')}</div>
     <div class="sec">By day</div>
@@ -730,18 +732,119 @@ function renderSummary(t, body) {
       return `<div class="sec">By currency</div><div class="card">${ks.sort((a, b) => byCur[b].home - byCur[a].home).map(c => `<div class="kv"><b>${fmt(byCur[c].amt, c)}</b><span>${c === t.home ? '' : '≈ ' + fmt(byCur[c].home, t.home) + ` · avg ${+(byCur[c].home / byCur[c].amt).toPrecision(4)}`}</span></div>`).join('')}</div>`;
     })()}
     ${people}`;
+  $('#shareSum', body).onclick = () => summarySheet(t);
 }
 
 function renderBalances(t, body) {
   const bal = balances(t), st = settlements(bal);
+  const sc = secondCur(t, (S.settings.sumOpts || {}).second), scRate = sc ? +curInfo(t, sc).rate : 0;
+  const alt = h => sc && scRate > 0 ? `<small class="muted" style="display:block;font-weight:400">${fmt(ZERO_DEC.has(sc) ? Math.round(h / scRate) : h / scRate, sc)}</small>` : '';
   body.innerHTML = `
+    <button class="btn ghost" id="shareBal" style="width:100%;margin-bottom:4px">📤 Share who pays whom${t.tgChat ? ' · post to group' : ''}</button>
     <div class="sec">Net balances</div>
-    <div class="card">${t.members.map(m => { const v = bal[m.id]; return `<div class="kv"><b>${esc(m.name)}</b><b class="${v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'muted'}">${Math.abs(v) < 0.005 ? 'settled' : (v > 0 ? 'gets back ' : 'owes ') + fmt(Math.abs(v), t.home)}</b></div>`; }).join('')}</div>
+    <div class="card">${t.members.map(m => { const v = bal[m.id]; return `<div class="kv" style="align-items:center"><b>${esc(m.name)}</b><b style="text-align:right" class="${v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'muted'}">${Math.abs(v) < 0.005 ? 'settled' : (v > 0 ? 'gets back ' : 'owes ') + fmt(Math.abs(v), t.home) + alt(Math.abs(v))}</b></div>`; }).join('')}</div>
     <div class="sec">Suggested settle-up</div>
-    ${st.length ? `<div class="card">${st.map((s, i) => `<div class="settle"><div class="mid"><b>${esc(memName(t, s.from))}</b> pays <b>${esc(memName(t, s.to))}</b><br><span class="muted">${fmt(s.amt, t.home)}</span></div><button class="btn sm" data-i="${i}">Record</button></div>`).join('')}</div>`
+    ${st.length ? `<div class="card">${st.map((s, i) => `<div class="settle"><div class="mid"><b>${esc(memName(t, s.from))}</b> pays <b>${esc(memName(t, s.to))}</b><br><span class="muted">${fmt(s.amt, t.home)}${sc && scRate > 0 ? ' · ' + fmt(ZERO_DEC.has(sc) ? Math.round(s.amt / scRate) : s.amt / scRate, sc) : ''}</span></div><button class="btn sm" data-i="${i}">Record</button></div>`).join('')}</div>`
       : `<div class="card muted" style="padding:16px;text-align:center">🎉 All settled up</div>`}
-    <p class="hint">Recording a payment adds it to the expense list (it doesn't count as spending).</p>`;
+    <p class="hint">Recording a payment adds it to the expense list (it doesn't count as spending).${sc && scRate > 0 ? ` ${sc} amounts use the trip rate (1 ${sc} = ${scRate} ${t.home}); change the currency shown in Share.` : ''}</p>`;
   $$('[data-i]', body).forEach(b => b.onclick = () => { const s = st[+b.dataset.i]; paymentSheet(t, null, s); });
+  $('#shareBal', body).onclick = () => summarySheet(t);
+}
+
+/* ---------- shareable trip summary (copy / share / post to Telegram) ---------- */
+// Unambiguous money for text shared outside the app: "S$12.30", "US$5.00", "¥3,200", "₩15,000".
+function fmtX(n, cur) {
+  let s = fmt(n, cur);
+  if (/^-?\$/.test(s)) s = s.replace('$', cur === 'SGD' ? 'S$' : cur === 'USD' ? 'US$' : cur + ' ');
+  return s.replace(/^JP¥/, '¥').replace(/^-JP¥/, '-¥');
+}
+const SUM_OPTS_DEFAULT = { cats: true, people: true, settle: true, second: 'auto' };
+function secondCur(t, want) {
+  const codes = tripCurs(t).map(c => c.code);
+  if (want === 'none' || !codes.length) return null;
+  if (want && want !== 'auto' && codes.includes(want)) return want;
+  return defaultCur(t) !== t.home ? defaultCur(t) : codes[0];
+}
+const shareName = (t, id) => { const m = t.members.find(x => x.id === id); if (!m) return '?'; if (m.tgName) return m.tgName; if (id === t.members[0].id && /^me$/i.test(m.name) && S.settings.myName) return S.settings.myName; return m.name; };
+function buildSummaryText(t, opts = {}, nameOf = (id) => shareName(t, id)) {
+  const o = { ...SUM_OPTS_DEFAULT, ...opts };
+  const sc = secondCur(t, o.second), scRate = sc ? +(curInfo(t, sc).rate) : 0;
+  const both = h => fmtX(h, t.home) + (sc && scRate > 0 ? ` (${fmtX(ZERO_DEC.has(sc) ? Math.round(h / scRate) : h / scRate, sc)})` : '');
+  const ex = expensesOf(t.id).filter(e => e.kind !== 'payment');
+  const tot = ex.reduce((a, e) => a + homeAmt(e, t), 0);
+  const multi = t.members.length > 1;
+  const L = [];
+  L.push(`${t.emoji || '🧳'} ${t.name}${t.start ? ' — ' + fmtRange(t.start, t.end) : ''}`);
+  L.push(`Total spent: ${both(tot)} · ${ex.length} expense${ex.length === 1 ? '' : 's'}`);
+  if (o.cats && ex.length) {
+    const byCat = {}; ex.forEach(e => byCat[e.category] = (byCat[e.category] || 0) + homeAmt(e, t));
+    L.push('', 'By category:');
+    Object.entries(byCat).sort((a, b) => b[1] - a[1]).forEach(([c, v]) => L.push(`${catOf(c).icon} ${catOf(c).name}: ${both(v)}`));
+  }
+  if (o.people && multi && ex.length) {
+    const sh = {}, paid = {}; t.members.forEach(m => { sh[m.id] = 0; paid[m.id] = 0; });
+    ex.forEach(e => { if (e.paidBy in paid) paid[e.paidBy] += homeAmt(e, t); for (const [id, v] of Object.entries(shares(e, t))) sh[id] += v; });
+    L.push('', 'Each person (share · paid):');
+    t.members.forEach(m => L.push(`${nameOf(m.id)}: ${both(sh[m.id])} · paid ${fmtX(paid[m.id], t.home)}`));
+  }
+  if (o.settle && multi) {
+    const st = settlements(balances(t));
+    L.push('');
+    if (st.length) { L.push('💸 To settle up:'); st.forEach(x => L.push(`• ${nameOf(x.from)} pays ${nameOf(x.to)} ${both(x.amt)}`)); }
+    else L.push('🎉 Everyone is settled up.');
+  }
+  if (sc && scRate > 0) L.push('', `${sc} amounts at 1 ${sc} = ${scRate} ${t.home}.`);
+  return L.join('\n');
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch {
+    const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); let ok = false; try { ok = document.execCommand('copy'); } catch {} ta.remove(); return ok;
+  }
+}
+function summarySheet(t) {
+  const o = { ...SUM_OPTS_DEFAULT, ...(S.settings.sumOpts || {}) };
+  const multi = t.members.length > 1, codes = tripCurs(t).map(c => c.code);
+  const el = openSheet(`
+    <h2><span>Share summary</span></h2>
+    ${codes.length ? `<div class="field"><label>Show amounts in</label><div class="chips" id="scur">
+      <button class="chip" data-c="none">${t.home} only</button>${codes.map(c => `<button class="chip" data-c="${c}">${t.home} + ${c}</button>`).join('')}</div></div>` : ''}
+    <div class="field"><label>Include</label><div class="chips" id="sinc">
+      <button class="chip" data-k="cats">Categories</button>${multi ? '<button class="chip" data-k="people">Each person</button><button class="chip" data-k="settle">Who pays whom</button>' : ''}</div></div>
+    ${t.members.length > 1 && /^me$/i.test(t.members[0].name) && !t.members[0].tgName ? `<div class="field"><label>Your name in shared text</label><input class="inp" id="myName" placeholder="Instead of “Me”" value="${esc(S.settings.myName || '')}"></div>` : ''}
+    <pre class="card" id="sumPre" style="padding:12px 14px;white-space:pre-wrap;font:13.5px/1.5 system-ui,sans-serif;margin:0 0 4px;max-height:42vh;overflow:auto"></pre>
+    <div class="actions" style="flex-wrap:wrap">
+      <button class="btn ghost" id="sCopy">📋 Copy</button><button class="btn ghost" id="sShare">📤 Share</button>
+      ${t.tgChat ? `<button class="btn" id="sPost" style="flex-basis:100%">📨 Post in “${esc(t.tgTitle || 'Telegram group')}”</button>` : ''}
+    </div>`);
+  const text = () => buildSummaryText(t, o);
+  const draw = () => {
+    const sc = secondCur(t, o.second);
+    $$('#scur .chip', el).forEach(b => b.classList.toggle('on', b.dataset.c === (sc || 'none')));
+    $$('#sinc .chip', el).forEach(b => b.classList.toggle('on', !!o[b.dataset.k]));
+    $('#sumPre', el).textContent = text();
+  };
+  const remember = () => { S.settings.sumOpts = { cats: o.cats, people: o.people, settle: o.settle, second: o.second }; saveSettings(); };
+  $$('#scur .chip', el).forEach(b => b.onclick = () => { o.second = b.dataset.c; remember(); draw(); });
+  const mn = $('#myName', el); if (mn) mn.oninput = () => { S.settings.myName = mn.value.trim(); saveSettings(); draw(); };
+  $$('#sinc .chip', el).forEach(b => b.onclick = () => { o[b.dataset.k] = !o[b.dataset.k]; remember(); draw(); });
+  $('#sCopy', el).onclick = async () => toast(await copyText(text()) ? 'Copied — paste it in your group chat' : 'Couldn’t copy');
+  $('#sShare', el).onclick = async () => {
+    const sh = plug('Share');
+    try {
+      if (sh) await sh.share({ title: t.name, text: text() });
+      else if (navigator.share) await navigator.share({ title: t.name, text: text() });
+      else toast(await copyText(text()) ? 'Copied — paste it anywhere' : 'Sharing isn’t available here');
+    } catch (e) { if (!/cancel|abort/i.test(String(e && (e.message || e.name)))) toast('Couldn’t share'); }
+  };
+  const post = $('#sPost', el);
+  if (post) post.onclick = async () => {
+    post.disabled = true; post.textContent = 'Posting…';
+    try { await tgApi('sendMessage', { chat_id: t.tgChat, text: text() }); toast('Posted in the group'); await closeSheetAndWait(); }
+    catch (e) { toast('Couldn’t post: ' + (e.message || e)); post.disabled = false; post.textContent = `📨 Post in “${t.tgTitle || 'Telegram group'}”`; }
+  };
+  draw();
 }
 
 /* ---------- trip sheet ---------- */
@@ -1615,8 +1718,8 @@ Add an expense you paid (split with everyone):
   /add 60 SGD hotel paid by Ben  #hotel
 Receipt: send a photo with the caption /add (or send it to me privately) and I'll read it.
 
-/balance — who owes whom
-/summary — totals by category
+/balance — who pays whom
+/summary — totals, everyone’s share and who pays whom
 /list — latest expenses
 /undo — remove your last expense
 /join — join this trip
@@ -1652,16 +1755,11 @@ async function tgHandle(u) {
   if (cmd === 'join' || cmd === 'start') { await tgSay(m.chat.id, (hi || `You’re already on the trip, ${mem.tgName || mem.name}. `) + 'Send /help to see what I can do.', m.message_id); if (cmd === 'start' && priv) await tgSay(m.chat.id, tgHelp(t)); return 1; }
   if (cmd === 'help') { await tgSay(m.chat.id, tgHelp(t), m.message_id); return 1; }
   if (cmd === 'balance') {
-    const bal = balances(t), st = settlements(bal);
-    const lines = t.members.map(x => { const v = bal[x.id]; return `${x.tgName || x.name}: ${Math.abs(v) < 0.005 ? 'settled' : (v > 0 ? 'gets back ' : 'owes ') + fmt(Math.abs(v), t.home)}`; });
-    await tgSay(m.chat.id, `💰 Balances — ${t.name}\n${lines.join('\n')}${st.length ? '\n\nTo settle up:\n' + st.map(x => `• ${tgN(t, x.from)} → ${tgN(t, x.to)}: ${fmt(x.amt, t.home)}`).join('\n') : '\n\n🎉 All settled up'}`, m.message_id);
+    await tgSay(m.chat.id, buildSummaryText(t, { ...(S.settings.sumOpts || {}), cats: false, people: false, settle: true }, id => tgN(t, id)), m.message_id);
     return 1;
   }
   if (cmd === 'summary') {
-    const tot = tripTotals(t), ex = expensesOf(t.id).filter(e => e.kind !== 'payment');
-    const byCat = {}; ex.forEach(e => byCat[e.category] = (byCat[e.category] || 0) + homeAmt(e, t));
-    const sh = {}; ex.forEach(e => { for (const [id, v] of Object.entries(shares(e, t))) sh[id] = (sh[id] || 0) + v; });
-    await tgSay(m.chat.id, `📊 ${t.name}: ${fmt(tot.total, t.home)} over ${tot.count} expense${tot.count === 1 ? '' : 's'}\n\n${Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([c, v]) => `${catOf(c).icon} ${catOf(c).name}: ${fmt(v, t.home)}`).join('\n')}\n\nEach person’s share:\n${t.members.map(x => `${x.tgName || x.name}: ${fmt(sh[x.id] || 0, t.home)}`).join('\n')}`, m.message_id);
+    await tgSay(m.chat.id, buildSummaryText(t, { ...(S.settings.sumOpts || {}), cats: true, people: true, settle: true }, id => tgN(t, id)), m.message_id);
     return 1;
   }
   if (cmd === 'list') {

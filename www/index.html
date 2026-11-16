@@ -35,8 +35,17 @@ input,select,textarea{font:inherit;color:var(--ink)}
 .trip{display:flex;gap:14px;padding:14px;align-items:center;width:100%;text-align:left}
 .sw{position:relative;overflow:hidden}
 .sw.tripsw{border-radius:16px;margin-bottom:10px}
-.sw-bg{position:absolute;inset:0;background:#b91c1c;color:#fff;display:flex;align-items:center;justify-content:flex-end;padding-right:22px;font-weight:650;font-size:14px;gap:6px;opacity:.75;transition:opacity .15s}
-.sw.armed .sw-bg{opacity:1;background:#dc2626}
+.sw-bg{position:absolute;inset:0;background:#dc2626;display:flex;justify-content:flex-end}
+.sw-bg .swdel{width:96px;color:#fff;font-weight:650;font-size:13.5px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+.sw-bg .swdel i{font-style:normal;font-size:19px}
+.ex,.trip{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.ex .ck{width:38px;height:38px;border-radius:99px;border:2px solid var(--line);display:none;place-items:center;flex:none;font-size:18px;color:var(--accent-ink)}
+.selmode .ex .ic{display:none}
+.selmode .ex .ck{display:grid}
+.selmode .ex.sel{background:var(--accent-soft)}
+.selmode .ex.sel .ck{background:var(--accent);border-color:var(--accent)}
+.selbar{background:var(--accent-soft)}
+.selbar h1{font-size:18px}
 .sw-fg{position:relative;touch-action:pan-y;transition:transform .22s cubic-bezier(.2,.8,.2,1);will-change:transform}
 .sw.gone{transition:height .2s ease,margin .2s ease;margin-bottom:0}
 #snack{position:fixed;left:16px;right:16px;bottom:calc(var(--sab) + 86px);background:var(--ink);color:var(--bg);border-radius:14px;padding:6px 6px 6px 16px;display:flex;align-items:center;gap:10px;z-index:61;transform:translateY(20px);opacity:0;pointer-events:none;transition:.2s;font-size:14px}
@@ -364,9 +373,10 @@ function settlements(bal) {
 /* ---------- navigation & sheets ---------- */
 const sheets = [];
 function routeParts() { return (location.hash.slice(1) || '/').split('/').filter(Boolean); }
-function go(hash) { hideSnack(); history.pushState({ lvl: 0, nav: true }, '', hash); render(); }
-function goBack() { if (history.state && history.state.nav) history.back(); else { history.replaceState(null, '', '#/'); render(); } }
+function go(hash) { hideSnack(); S.sel = null; openSw = null; history.pushState({ lvl: 0, nav: true }, '', hash); render(); }
+function goBack() { S.sel = null; openSw = null; if (history.state && history.state.nav) history.back(); else { history.replaceState(null, '', '#/'); render(); } }
 function openSheet(html, opts = {}) {
+  $('#toast').classList.remove('show');
   const wrap = document.createElement('div');
   wrap.className = 'sheet-wrap';
   wrap.innerHTML = `<div class="backdrop"></div><div class="sheet ${opts.full ? 'full' : ''}">${opts.full ? '' : '<div class="grab"></div>'}${html}</div>`;
@@ -389,6 +399,7 @@ let renderedRoute = null;
 window.addEventListener('popstate', () => {
   const lvl = (history.state && history.state.lvl) || 0;
   while (sheets.length > lvl) popSheet();
+  if (S.sel && !(history.state && history.state.sel) && !sheets.length) { S.sel = null; closeSwipe(); render(); return; }
   const r = location.hash;
   if (r !== renderedRoute) render();
 });
@@ -425,39 +436,47 @@ function snack(msg, onUndo) {
   el.classList.add('show'); clearTimeout(snackT); snackT = setTimeout(hideSnack, 6000);
   el.querySelector('button').onclick = async () => { hideSnack(); await onUndo(); rerender(); toast('Restored'); };
 }
-function swipeWrap(inner, cls = '') { return `<div class="sw ${cls}"><div class="sw-bg">🗑️ Delete</div>${inner}</div>`; }
-function enableSwipe(wrap, onDelete) {
+function swipeWrap(inner, cls = '') { return `<div class="sw ${cls}"><div class="sw-bg"><button class="swdel"><i>🗑️</i>Delete</button></div>${inner}</div>`; }
+const REVEAL = 96;
+let openSw = null; // the row currently showing its Delete button
+function closeSwipe(w = openSw) { if (!w) return; const fg = w.querySelector('.sw-fg'); fg.style.transform = ''; w.classList.remove('open'); if (openSw === w) openSw = null; }
+document.addEventListener('pointerdown', e => { if (openSw && !openSw.contains(e.target)) closeSwipe(); }, true);
+function enableSwipe(wrap, onDelete, opts = {}) {
   const fg = wrap.querySelector('.sw-fg');
-  let x0, y0, dx = 0, id = null, state = 'idle'; // idle | pending | swiping
+  let x0, y0, dx = 0, base = 0, id = null, state = 'idle', pressT = null, longFired = false;
+  const cancelPress = () => { clearTimeout(pressT); pressT = null; };
   fg.addEventListener('pointerdown', e => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    x0 = e.clientX; y0 = e.clientY; dx = 0; id = e.pointerId; state = 'pending'; fg.style.transition = 'none';
+    if (opts.disabled && opts.disabled()) { state = 'idle'; return; }
+    x0 = e.clientX; y0 = e.clientY; id = e.pointerId; base = wrap.classList.contains('open') ? -REVEAL : 0; dx = base; state = 'pending'; longFired = false;
+    fg.style.transition = 'none';
+    if (opts.onLongPress && !base) pressT = setTimeout(() => { pressT = null; longFired = true; state = 'idle'; fg.style.transition = ''; fg.dataset.justSwiped = '1'; setTimeout(() => delete fg.dataset.justSwiped, 600); if (navigator.vibrate) try { navigator.vibrate(15); } catch {} opts.onLongPress(); }, 480);
   });
   fg.addEventListener('pointermove', e => {
     if (state === 'idle' || e.pointerId !== id) return;
     const mx = e.clientX - x0, my = e.clientY - y0;
+    if (Math.abs(mx) > 8 || Math.abs(my) > 8) cancelPress();
     if (state === 'pending') {
       if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
-      if (mx < 0 && Math.abs(mx) > Math.abs(my) * 1.3) { state = 'swiping'; try { fg.setPointerCapture(id); } catch {} }
+      if (Math.abs(mx) > Math.abs(my) * 1.3 && (mx < 0 || base)) { state = 'swiping'; if (openSw && openSw !== wrap) closeSwipe(); try { fg.setPointerCapture(id); } catch {} }
       else { state = 'idle'; fg.style.transition = ''; return; }
     }
-    dx = Math.min(0, mx);
+    dx = Math.max(-REVEAL * 1.6, Math.min(0, base + mx));
     fg.style.transform = `translateX(${dx}px)`;
-    wrap.classList.toggle('armed', -dx > wrap.offsetWidth * 0.35);
   });
   const end = () => {
+    cancelPress();
     if (state === 'idle') return;
     const swiped = state === 'swiping'; state = 'idle'; fg.style.transition = '';
-    if (!swiped) return;
+    if (!swiped) { if (base) { fg.dataset.justSwiped = '1'; setTimeout(() => delete fg.dataset.justSwiped, 350); closeSwipe(wrap); } return; }
     fg.dataset.justSwiped = '1'; setTimeout(() => delete fg.dataset.justSwiped, 350);
-    if (-dx > wrap.offsetWidth * 0.35) {
-      fg.style.transform = 'translateX(-105%)';
-      setTimeout(() => { wrap.style.height = wrap.offsetHeight + 'px'; wrap.offsetHeight; wrap.classList.add('gone'); wrap.style.height = '0px'; }, 160);
-      setTimeout(onDelete, 380);
-    } else { fg.style.transform = ''; wrap.classList.remove('armed'); }
+    if (-dx > REVEAL / 2) { fg.style.transform = `translateX(${-REVEAL}px)`; wrap.classList.add('open'); openSw = wrap; }
+    else closeSwipe(wrap);
   };
   fg.addEventListener('pointerup', end); fg.addEventListener('pointercancel', end);
-  fg.addEventListener('click', e => { if (fg.dataset.justSwiped) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+  fg.addEventListener('contextmenu', e => { if (opts.onLongPress) e.preventDefault(); });
+  fg.addEventListener('click', e => { if (fg.dataset.justSwiped || longFired) { e.stopImmediatePropagation(); e.preventDefault(); longFired = false; } }, true);
+  wrap.querySelector('.swdel').onclick = () => { closeSwipe(wrap); onDelete(); };
 }
 async function snapshotExpense(e) {
   const recs = [];
@@ -466,12 +485,32 @@ async function snapshotExpense(e) {
 }
 async function restoreExpense(sn) { for (const r of sn.recs) await db.put('receipts', r); await saveExpense(sn.e); }
 async function swipeDeleteExpense(t, e) {
+  const what = e.kind === 'payment' ? 'this payment' : `“${e.title || catOf(e.category).name}” (${fmt(e.amount, e.currency)})`;
+  if (!await ask('Delete expense?', `Delete ${what}${(e.receipts || []).length ? ' and its receipts' : ''}?`, 'Delete', true)) return;
   const sn = await snapshotExpense(e);
   await deleteExpense(e); rerender();
   const label = e.kind === 'payment' ? 'Payment deleted' : `Deleted “${e.title || catOf(e.category).name}”`;
   snack(label, () => restoreExpense(sn));
 }
+async function deleteSelected(t) {
+  const ids = [...S.sel], n = ids.length;
+  if (!n) return;
+  if (!await ask(`Delete ${n} item${n === 1 ? '' : 's'}?`, 'Any attached receipts will be deleted too.', 'Delete', true)) return;
+  const sns = [];
+  for (const id of ids) { const e = S.expenses.find(x => x.id === id); if (e) { sns.push(await snapshotExpense(e)); await deleteExpense(e); } }
+  exitSelect();
+  snack(`Deleted ${n} item${n === 1 ? '' : 's'}`, async () => { for (const sn of sns) await restoreExpense(sn); });
+}
+function enterSelect(id) {
+  closeSwipe();
+  S.sel = new Set([id]);
+  history.pushState({ lvl: 0, nav: history.state && history.state.nav, sel: true }, '');
+  rerender();
+}
+function exitSelect() { if (!S.sel) return; if (history.state && history.state.sel) history.back(); else { S.sel = null; rerender(); } }
 async function swipeDeleteTrip(t) {
+  const n = expensesOf(t.id).length;
+  if (!await ask('Delete trip?', `“${t.name}”${n ? ` and its ${n} expense${n === 1 ? '' : 's'} (with receipts)` : ''} will be deleted.`, 'Delete', true)) return;
   const trip = JSON.parse(JSON.stringify(t));
   const sns = []; for (const e of expensesOf(t.id)) sns.push(await snapshotExpense(e));
   await deleteTrip(t); rerender();
@@ -505,7 +544,7 @@ function renderHome() {
       ${trips.length ? `
         ${upcoming.length ? `<div class="sec">Current & upcoming</div>${upcoming.map(card).join('')}` : ''}
         ${past.length ? `<div class="sec">Past trips</div>${past.map(card).join('')}` : ''}
-        <p class="swipehint">Swipe a trip left to delete it</p>
+        <p class="swipehint">Swipe a trip left to show Delete</p>
       ` : `<div class="empty"><div class="big">🧳</div><b>No trips yet</b><p>Create a trip, then log food, transport, hotels and more — with receipts.</p></div>`}
     </div>
     <button class="fab" id="newTrip"><span style="font-size:20px;line-height:1">＋</span> New trip</button>`;
@@ -523,8 +562,11 @@ function renderTrip(t) {
   if (!multi && S.tab === 'bal') S.tab = 'list';
   const budget = +t.budget || 0;
   const days = t.start && t.end ? Math.round((parseD(t.end) - parseD(t.start)) / 864e5) + 1 : 0;
+  if (S.sel && S.tab !== 'list') S.sel = null;
+  const selBar = S.sel ? `<div class="hdr selbar"><button class="ibtn" id="selX" aria-label="Cancel">✕</button><div class="t"><h1>${S.sel.size} selected</h1></div>
+      <button class="btn ghost sm" id="selAll">Select all</button><button class="ibtn" id="selDel" aria-label="Delete selected" ${S.sel.size ? '' : 'disabled style="opacity:.4"'}>🗑️</button></div>` : '';
   $('#app').innerHTML = `
-    <div class="hdr"><button class="ibtn" id="back" aria-label="Back">←</button>
+    ${selBar}<div class="hdr" ${S.sel ? 'style="display:none"' : ''}><button class="ibtn" id="back" aria-label="Back">←</button>
       <div class="t"><h1>${esc(t.emoji || '🧳')} ${esc(t.name)}</h1><small>${esc(fmtRange(t.start, t.end) || 'No dates')}${t.currency !== t.home ? ` · 1 ${t.currency} = ${t.rate} ${t.home}${t.dayRates && Object.values(t.dayRates).some(v => +v > 0) ? ' + daily rates' : ''}` : ''}</small></div>
       <button class="ibtn" id="more" aria-label="More">⋯</button></div>
     <div class="wrap">
@@ -545,8 +587,17 @@ function renderTrip(t) {
       </div>
       <div id="tabbody"></div>
     </div>
-    <button class="fab" id="addEx"><span style="font-size:20px;line-height:1">＋</span> Add expense</button>`;
+    <button class="fab" id="addEx" ${S.sel ? 'style="display:none"' : ''}><span style="font-size:20px;line-height:1">＋</span> Add expense</button>`;
   $('#back').onclick = goBack;
+  if (S.sel) {
+    $('#selX').onclick = exitSelect;
+    $('#selDel').onclick = () => deleteSelected(t);
+    $('#selAll').onclick = () => {
+      const vis = $$('#tabbody .ex').map(b => b.dataset.id);
+      const all = vis.every(id => S.sel.has(id));
+      vis.forEach(id => all ? S.sel.delete(id) : S.sel.add(id)); renderTrip(t);
+    };
+  }
   $('#more').onclick = () => menu([
     { icon: '✏️', label: 'Edit trip', run: () => tripSheet(t) },
     ...(t.currency !== t.home ? [{ icon: '💱', label: 'Exchange rates by day', run: () => ratesSheet(t) }] : []),
@@ -558,7 +609,7 @@ function renderTrip(t) {
       } } },
   ]);
   $('#addEx').onclick = () => expenseSheet(t);
-  $$('.tabs button').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; renderTrip(t); });
+  $$('.tabs button').forEach(b => b.onclick = () => { if (S.sel) { exitSelect(); S.tab = b.dataset.tab; return; } S.tab = b.dataset.tab; renderTrip(t); });
   const body = $('#tabbody');
   if (S.tab === 'sum') renderSummary(t, body);
   else if (S.tab === 'bal') renderBalances(t, body);
@@ -567,7 +618,7 @@ function renderTrip(t) {
 
 function exRow(e, t) {
   if (e.kind === 'payment') {
-    return swipeWrap(`<button class="ex sw-fg" data-id="${e.id}"><div class="ic" style="background:var(--accent-soft)">🤝</div>
+    return swipeWrap(`<button class="ex sw-fg ${S.sel && S.sel.has(e.id) ? 'sel' : ''}" data-id="${e.id}"><div class="ck">✓</div><div class="ic" style="background:var(--accent-soft)">🤝</div>
       <div class="mid"><b>${esc(memName(t, e.paidBy))} paid ${esc(memName(t, e.to))}</b><small>Payment${e.notes ? ' · ' + esc(e.notes) : ''}</small></div>
       <div class="amt muted">${fmt(e.amount, e.currency)}</div></button>`);
   }
@@ -576,7 +627,7 @@ function exRow(e, t) {
   const sub = [c.name];
   if (multi) sub.push(esc(memName(t, e.paidBy)) + ' paid');
   if ((e.receipts || []).length) sub.push('📎' + e.receipts.length);
-  return swipeWrap(`<button class="ex sw-fg" data-id="${e.id}"><div class="ic" style="background:${c.color}22">${c.icon}</div>
+  return swipeWrap(`<button class="ex sw-fg ${S.sel && S.sel.has(e.id) ? 'sel' : ''}" data-id="${e.id}"><div class="ck">✓</div><div class="ic" style="background:${c.color}22">${c.icon}</div>
     <div class="mid"><b>${esc(e.title || c.name)}</b><small>${sub.join(' · ')}</small></div>
     <div class="amt">${fmt(e.amount, e.currency)}${foreign ? `<small>${fmt(homeAmt(e, t), t.home)}</small>` : ''}</div></button>`);
 }
@@ -593,21 +644,23 @@ function renderList(t, body) {
   body.innerHTML = all.length ? `
     <input class="search" id="q" placeholder="Search expenses" value="${esc(S.q)}">
     ${usedCats.length > 1 ? `<div class="chips"><button class="chip ${!S.cat ? 'on' : ''}" data-c="">All</button>${usedCats.map(id => { const c = catOf(id); return `<button class="chip ${S.cat === id ? 'on' : ''}" data-c="${id}">${c.icon} ${esc(c.name)}</button>`; }).join('')}</div>` : ''}
-    <div id="groups">${Object.keys(groups).map(d => {
+    <div id="groups" class="${S.sel ? 'selmode' : ''}">${Object.keys(groups).map(d => {
       const dayTot = groups[d].filter(e => e.kind !== 'payment').reduce((a, e) => a + homeAmt(e, t), 0);
       return `<div class="day"><span>${fmtDay(d)}</span><span>${fmt(dayTot, t.home)}</span></div><div class="card list">${groups[d].map(e => exRow(e, t)).join('')}</div>`;
     }).join('') || '<div class="empty">No matches</div>'}</div>
-    <p class="swipehint">Swipe an expense left to delete it</p>`
+    <p class="swipehint">${S.sel ? 'Tap items to select them' : 'Swipe left to delete · press and hold to select several'}</p>`
     : `<div class="empty"><div class="big">🧾</div><b>Nothing logged yet</b><p>Tap “Add expense” to log your first one.</p></div>`;
   const q = $('#q', body);
   if (q) q.oninput = () => { S.q = q.value; const pos = q.selectionStart; renderList(t, body); const n = $('#q', body); n.focus(); n.setSelectionRange(pos, pos); };
   $$('.chip', body).forEach(b => b.onclick = () => { S.cat = b.dataset.c || null; renderList(t, body); });
   $$('.ex', body).forEach(b => {
     b.onclick = () => {
+      if (S.sel) { const id = b.dataset.id; S.sel.has(id) ? S.sel.delete(id) : S.sel.add(id); renderTrip(t); return; }
       const e = S.expenses.find(x => x.id === b.dataset.id);
       e.kind === 'payment' ? paymentSheet(t, e) : expenseSheet(t, e);
     };
-    enableSwipe(b.parentElement, () => { const e = S.expenses.find(x => x.id === b.dataset.id); if (e) swipeDeleteExpense(t, e); });
+    enableSwipe(b.parentElement, () => { const e = S.expenses.find(x => x.id === b.dataset.id); if (e) swipeDeleteExpense(t, e); },
+      { disabled: () => !!S.sel, onLongPress: () => enterSelect(b.dataset.id) });
   });
 }
 

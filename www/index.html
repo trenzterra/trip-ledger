@@ -61,6 +61,10 @@ input,select,textarea{font:inherit;color:var(--ink)}
 .tgbar a{color:var(--accent);font-weight:600;text-decoration:none}
 .review{color:var(--danger);font-weight:600}
 code{font-family:ui-monospace,Menlo,monospace;font-size:.92em;background:var(--line);padding:1px 5px;border-radius:5px}
+.currow{display:flex;align-items:center;gap:6px;margin-bottom:8px}
+.currow .cc{width:78px;flex:none;text-transform:uppercase;text-align:center;padding:12px 6px}
+.currow .cr{flex:1;min-width:0}
+.currow .eq,.currow .hcode{font-size:13px;flex:none}
 .swipehint{text-align:center;font-size:12px;color:var(--muted);margin:14px 0 0}
 .trip .em{font-size:28px;width:52px;height:52px;border-radius:14px;background:var(--accent-soft);display:grid;place-items:center;flex:none}
 .trip .mid{flex:1;min-width:0}
@@ -297,16 +301,28 @@ async function deleteTrip(t) {
 }
 
 /* ---------- money maths ---------- */
-function dayRate(t, date) { const d = t.dayRates && +t.dayRates[date]; return d > 0 ? d : 0; }
+// A trip has a home currency plus any number of foreign currencies, each with a default rate and optional daily rates.
+function migrateTrip(t) {
+  if (Array.isArray(t.currencies)) return false;
+  t.currencies = t.currency && t.currency !== t.home ? [{ code: t.currency, rate: +t.rate || 0, dayRates: t.dayRates || {} }] : [];
+  delete t.rate; delete t.dayRates;
+  return true;
+}
+const tripCurs = t => t.currencies || [];
+const curInfo = (t, code) => tripCurs(t).find(c => c.code === code);
+const tripCodes = t => [...tripCurs(t).map(c => c.code), t.home];
+const defaultCur = t => tripCodes(t).includes(t.lastCur) ? t.lastCur : (tripCurs(t)[0] ? tripCurs(t)[0].code : t.home);
+function dayRate(t, date, code) { const c = curInfo(t, code); const d = c && c.dayRates && +c.dayRates[date]; return d > 0 ? d : 0; }
+function baseRate(t, code, date) { const c = curInfo(t, code); return dayRate(t, date, code) || (c && +c.rate) || 0; }
 function rateFor(e, t, date = e.date) {
   if (e.currency === t.home) return 1;
   if (+e.rate > 0) return +e.rate;
-  return dayRate(t, date) || t.rate || 0;
+  return baseRate(t, e.currency, date);
 }
 function rateSource(e, t, date = e.date) {
   if (e.currency === t.home) return '';
   if (+e.rate > 0) return 'this expense';
-  if (dayRate(t, date)) return 'rate for ' + fmtDay(date);
+  if (dayRate(t, date, e.currency)) return 'rate for ' + fmtDay(date);
   return 'trip rate';
 }
 function homeAmt(e, t) {
@@ -580,7 +596,7 @@ function renderTrip(t) {
       <button class="btn ghost sm" id="selAll">Select all</button><button class="ibtn" id="selDel" aria-label="Delete selected" ${S.sel.size ? '' : 'disabled style="opacity:.4"'}>🗑️</button></div>` : '';
   $('#app').innerHTML = `
     ${selBar}<div class="hdr" ${S.sel ? 'style="display:none"' : ''}><button class="ibtn" id="back" aria-label="Back">←</button>
-      <div class="t"><h1>${esc(t.emoji || '🧳')} ${esc(t.name)}</h1><small>${esc(fmtRange(t.start, t.end) || 'No dates')}${t.currency !== t.home ? ` · 1 ${t.currency} = ${t.rate} ${t.home}${t.dayRates && Object.values(t.dayRates).some(v => +v > 0) ? ' + daily rates' : ''}` : ''}</small></div>
+      <div class="t"><h1>${esc(t.emoji || '🧳')} ${esc(t.name)}</h1><small>${esc(fmtRange(t.start, t.end) || 'No dates')}${(() => { const cs = tripCurs(t); if (!cs.length) return ''; const daily = cs.some(c => Object.values(c.dayRates || {}).some(v => +v > 0)) ? ' + daily rates' : ''; return cs.length === 1 ? ` · 1 ${cs[0].code} = ${cs[0].rate} ${t.home}${daily}` : ` · ${cs.map(c => c.code).join(', ')} → ${t.home}${daily}`; })()}</small></div>
       <button class="ibtn" id="more" aria-label="More">⋯</button></div>
     <div class="wrap">
       <div class="card hero">
@@ -615,7 +631,7 @@ function renderTrip(t) {
   }
   $('#more').onclick = () => menu([
     { icon: '✏️', label: 'Edit trip', run: () => tripSheet(t) },
-    ...(t.currency !== t.home ? [{ icon: '💱', label: 'Exchange rates by day', run: () => ratesSheet(t) }] : []),
+    ...(tripCurs(t).length ? [{ icon: '💱', label: 'Exchange rates', run: () => ratesSheet(t) }] : []),
     { icon: '📨', label: t.tgChat ? 'Telegram group (linked)' : 'Link a Telegram group', run: () => telegramSheet(t) },
     ...(multi ? [{ icon: '🤝', label: 'Record a payment', run: () => paymentSheet(t) }] : []),
     { icon: '📄', label: 'Export CSV', run: () => exportCSV(t) },
@@ -708,6 +724,11 @@ function renderSummary(t, body) {
     <div class="sec">By day</div>
     <div class="card"><div class="days">${dayKeys.map(k => `<div class="d" title="${fmtDay(k)}: ${fmt(byDay[k] || 0, t.home)}"><i style="height:${(byDay[k] || 0) / maxDay * 85}%"></i><small>${parseD(k).getDate()}</small></div>`).join('')}</div>
       <div class="kv"><span>Highest day</span><b>${(() => { const k = Object.keys(byDay).sort((a, b) => byDay[b] - byDay[a])[0]; return fmtDay(k) + ' · ' + fmt(byDay[k], t.home); })()}</b></div></div>
+    ${(() => {
+      const byCur = {}; ex.forEach(e => { const b = byCur[e.currency] = byCur[e.currency] || { amt: 0, home: 0 }; b.amt += e.amount; b.home += homeAmt(e, t); });
+      const ks = Object.keys(byCur); if (ks.length < 2) return '';
+      return `<div class="sec">By currency</div><div class="card">${ks.sort((a, b) => byCur[b].home - byCur[a].home).map(c => `<div class="kv"><b>${fmt(byCur[c].amt, c)}</b><span>${c === t.home ? '' : '≈ ' + fmt(byCur[c].home, t.home) + ` · avg ${+(byCur[c].home / byCur[c].amt).toPrecision(4)}`}</span></div>`).join('')}</div>`;
+    })()}
     ${people}`;
 }
 
@@ -728,21 +749,24 @@ const EMOJIS = ['🧳','✈️','🏖️','🏔️','🗼','🏯','🌏','🚗',
 function tripSheet(trip) {
   const isNew = !trip;
   const f = trip ? JSON.parse(JSON.stringify(trip)) : {
-    id: uid(), name: '', emoji: '🧳', start: today(), end: '', home: S.settings.home, currency: S.settings.home, rate: 1, budget: '',
+    id: uid(), name: '', emoji: '🧳', start: today(), end: '', home: S.settings.home, currency: S.settings.home, currencies: [], budget: '',
     members: [{ id: uid(), name: 'Me' }], createdAt: Date.now(),
   };
+  migrateTrip(f);
+  f.currencies = f.currencies.map(c => ({ ...c, orig: c.code }));
+  if (isNew) f.currencies.push({ code: '', rate: '', dayRates: {} });
   const el = openSheet(`
     <h2><span>${isNew ? 'New trip' : 'Edit trip'}</span></h2>
     <div class="field"><label>Trip name</label><input class="inp" id="tn" placeholder="e.g. Tokyo Dec 2026" value="${esc(f.name)}">
       <div class="emojis">${EMOJIS.map(e => `<button data-e="${e}" class="${f.emoji === e ? 'on' : ''}">${e}</button>`).join('')}</div></div>
     <div class="row2 field"><div><label class="flabel">Start</label><input type="date" class="inp" id="ts" value="${f.start || ''}"></div>
       <div><label class="flabel">End</label><input type="date" class="inp" id="te" value="${f.end || ''}"></div></div>
-    <div class="row2 field"><div><label class="flabel">Trip currency</label><input class="inp" id="tc" list="curlist" value="${esc(f.currency)}" autocapitalize="characters" maxlength="3"></div>
-      <div><label class="flabel">Home currency</label><input class="inp" id="th" list="curlist" value="${esc(f.home)}" autocapitalize="characters" maxlength="3"></div></div>
+    <div class="field"><label>Home currency</label><input class="inp" id="th" list="curlist" value="${esc(f.home)}" autocapitalize="characters" maxlength="3" style="max-width:140px"></div>
     <datalist id="curlist">${CURRENCIES.map(c => `<option value="${c}">`).join('')}</datalist>
-    <div class="field" id="rateBox"><label id="rl"></label>
-      <div class="row2"><input class="inp" id="tr" inputmode="decimal" value="${f.rate}"><button class="btn ghost" id="fetchRate" style="flex:none">Get live rate</button></div>
-      <p class="hint">Default rate for the trip. You can also set rates per day (trip menu ⋯ ▸ Exchange rates by day) or on individual expenses.</p></div>
+    <div class="field"><label>Foreign currencies on this trip</label>
+      <div id="curs"></div>
+      <button class="btn ghost sm" id="addCur">＋ Add a currency</button>
+      <p class="hint">Visiting several countries? Add each currency with its rate to <span class="hl">${esc(f.home)}</span>. New expenses default to the currency used last. Set rates per day in ⋯ ▸ Exchange rates, or on individual expenses. Leave empty for a trip at home.</p></div>
     <div class="field"><label>Budget (optional, in <span id="bh">${esc(f.home)}</span>)</label><input class="inp" id="tb" inputmode="decimal" value="${esc(f.budget)}" placeholder="No budget"></div>
     <div class="field"><label>People on this trip</label><div id="mems"></div>
       <button class="btn ghost sm" id="addMem">＋ Add person</button>
@@ -760,45 +784,64 @@ function tripSheet(trip) {
     });
   };
   drawMems();
-  const syncRate = () => {
-    const c = $('#tc', el).value.toUpperCase().trim(), h = $('#th', el).value.toUpperCase().trim();
-    $('#rateBox', el).style.display = c && h && c !== h ? '' : 'none';
-    $('#rl', el).textContent = `Exchange rate: 1 ${c || '???'} = ? ${h || '???'}`;
-    $('#bh', el).textContent = h;
+  const usedCur = code => code ? expensesOf(f.id).filter(e => e.currency === code).length : 0;
+  const homeNow = () => $('#th', el).value.toUpperCase().trim() || '???';
+  const drawCurs = () => {
+    $('#curs', el).innerHTML = f.currencies.map((c, i) => `<div class="currow">
+      <input class="inp cc" data-ci="${i}" list="curlist" maxlength="3" autocapitalize="characters" placeholder="e.g. JPY" value="${esc(c.code)}">
+      <span class="muted eq">1 = </span><input class="inp cr" data-ri="${i}" inputmode="decimal" placeholder="rate" value="${c.rate === '' ? '' : c.rate}">
+      <span class="muted hcode">${esc(homeNow())}</span>
+      <button class="ibtn" data-get="${i}" aria-label="Get live rate" title="Get live rate">↻</button><button class="ibtn" data-rmc="${i}" aria-label="Remove">✕</button></div>`).join('')
+      || '<p class="hint" style="margin:0 2px 8px">No foreign currencies — everything is in ' + esc(homeNow()) + '.</p>';
+    $$('[data-ci]', el).forEach(inp => inp.oninput = () => { f.currencies[+inp.dataset.ci].code = inp.value.toUpperCase().trim(); });
+    $$('[data-ri]', el).forEach(inp => inp.oninput = () => { f.currencies[+inp.dataset.ri].rate = inp.value.trim(); });
+    $$('[data-rmc]', el).forEach(b => b.onclick = () => {
+      const c = f.currencies[+b.dataset.rmc], n = usedCur(c.orig);
+      if (n) return toast(`${c.orig} is used by ${n} expense${n === 1 ? '' : 's'} — can't remove`);
+      f.currencies.splice(+b.dataset.rmc, 1); drawCurs();
+    });
+    $$('[data-get]', el).forEach(b => b.onclick = async () => {
+      const c = f.currencies[+b.dataset.get], h = homeNow();
+      if (!/^[A-Z]{3}$/.test(c.code)) return toast('Enter the currency code first, e.g. JPY');
+      b.disabled = true; b.textContent = '…';
+      try { const r = await fetchRate(c.code, h, null); c.rate = r.rate; toast(`1 ${c.code} = ${r.rate} ${h} (${r.date})`); drawCurs(); }
+      catch { toast('Couldn’t fetch a rate — enter it manually'); b.disabled = false; b.textContent = '↻'; }
+    });
   };
-  syncRate();
-  $('#tc', el).oninput = syncRate; $('#th', el).oninput = syncRate;
+  drawCurs();
+  $('#addCur', el).onclick = () => { f.currencies.push({ code: '', rate: '', dayRates: {} }); drawCurs(); $$('.cc', el).pop().focus(); };
+  $('#th', el).oninput = () => { const h = homeNow(); $$('.hcode', el).forEach(x => x.textContent = h); $('#bh', el).textContent = h; $$('.hl', el).forEach(x => x.textContent = h); };
   $$('[data-e]', el).forEach(b => b.onclick = () => { f.emoji = b.dataset.e; $$('[data-e]', el).forEach(x => x.classList.toggle('on', x === b)); });
   $('#addMem', el).onclick = () => { f.members.push({ id: uid(), name: '' }); drawMems(); $$('[data-m]', el).pop().focus(); };
-  $('#fetchRate', el).onclick = async () => {
-    const c = $('#tc', el).value.toUpperCase().trim(), h = $('#th', el).value.toUpperCase().trim();
-    const b = $('#fetchRate', el); b.disabled = true; b.textContent = '…';
-    try {
-      const r = await fetchRate(c, h, null);
-      $('#tr', el).value = r.rate; toast(`1 ${c} = ${r.rate} ${h} (${r.date})`);
-    } catch { toast('Couldn’t fetch a rate — enter it manually'); }
-    b.disabled = false; b.textContent = 'Get live rate';
-  };
   $('#cancel', el).onclick = () => closeSheet();
   $('#save', el).onclick = async () => {
     f.name = $('#tn', el).value.trim();
     f.start = $('#ts', el).value; f.end = $('#te', el).value;
-    f.currency = $('#tc', el).value.toUpperCase().trim(); f.home = $('#th', el).value.toUpperCase().trim();
+    f.home = $('#th', el).value.toUpperCase().trim();
     if (!f.name) return toast('Give the trip a name');
-    if (!/^[A-Z]{3}$/.test(f.currency) || !/^[A-Z]{3}$/.test(f.home)) return toast('Currencies should be 3-letter codes, e.g. JPY');
+    if (!/^[A-Z]{3}$/.test(f.home)) return toast('Home currency should be a 3-letter code, e.g. SGD');
     if (f.end && f.start && f.end < f.start) return toast('End date is before start date');
-    f.rate = f.currency === f.home ? 1 : num($('#tr', el).value);
-    if (!(f.rate > 0)) return toast('Enter an exchange rate');
+    const rows = [], seen = new Set();
+    for (const c of f.currencies) {
+      if (!c.code) { if (usedCur(c.orig)) return toast(`${c.orig} is used by expenses — enter its code`); continue; }
+      if (!/^[A-Z]{3}$/.test(c.code)) return toast(`“${c.code}” isn’t a 3-letter currency code`);
+      if (c.code === f.home) return toast(`${c.code} is your home currency — remove it from the list`);
+      if (seen.has(c.code)) return toast(`${c.code} is listed twice`);
+      const r = num(c.rate); if (!(r > 0)) return toast(`Enter the rate for ${c.code}`);
+      seen.add(c.code); rows.push({ code: c.code, rate: r, dayRates: c.dayRates || {}, orig: c.orig });
+    }
     const b = $('#tb', el).value.trim(); f.budget = b ? num(b) : '';
     if (b && !(f.budget > 0)) return toast('Budget should be a number');
     f.members = f.members.map((m, i) => ({ ...m, name: m.name.trim() || (i ? 'Person ' + (i + 1) : 'Me') }));
-    if (!isNew && (trip.currency !== f.currency || trip.home !== f.home)) {
-      f.dayRates = {};
-      for (const e of expensesOf(f.id)) {
-        if (e.currency === trip.home) e.currency = f.home; else e.currency = f.currency;
-        delete e.rate; await saveExpense(e);
-      }
+    if (!isNew) {
+      const ren = Object.fromEntries(rows.filter(r => r.orig && r.orig !== r.code).map(r => [r.orig, r.code]));
+      if (trip.home !== f.home) ren[trip.home] = f.home;
+      for (const e of expensesOf(f.id)) if (ren[e.currency]) { e.currency = ren[e.currency]; delete e.rate; await saveExpense(e); }
+      if (trip.home !== f.home && rows.length) toast(`Check the exchange rates — they’re now to ${f.home}`);
     }
+    f.currencies = rows.map(({ code, rate, dayRates }) => ({ code, rate, dayRates }));
+    f.currency = f.currencies[0] ? f.currencies[0].code : f.home;
+    if (!tripCodes(f).includes(f.lastCur)) delete f.lastCur;
     await saveTrip(f);
     await closeSheetAndWait();
     if (isNew) { S.tab = 'list'; S.cat = null; S.q = ''; go('#/trip/' + f.id); } else rerender();
@@ -809,39 +852,63 @@ function tripSheet(trip) {
 
 /* ---------- exchange rates by day ---------- */
 function ratesSheet(t) {
-  const set = new Set();
-  if (t.start && t.end && t.end >= t.start) {
-    const n = Math.round((parseD(t.end) - parseD(t.start)) / 864e5) + 1;
-    if (n <= 90) for (let d = parseD(t.start); d <= parseD(t.end); d.setDate(d.getDate() + 1)) set.add(isoDate(d));
-  }
-  expensesOf(t.id).forEach(e => { if (e.currency !== t.home) set.add(e.date); });
-  Object.keys(t.dayRates || {}).forEach(d => set.add(d));
-  const days = [...set].sort();
-  const dr = { ...(t.dayRates || {}) };
+  const cs = tripCurs(t);
+  if (!cs.length) return toast('Add a foreign currency to the trip first');
+  const edit = Object.fromEntries(cs.map(c => [c.code, { rate: c.rate, dayRates: { ...(c.dayRates || {}) } }]));
+  let cur = defaultCur(t) !== t.home ? defaultCur(t) : cs[0].code;
+  const daysFor = code => {
+    const set = new Set();
+    if (t.start && t.end && t.end >= t.start) {
+      const n = Math.round((parseD(t.end) - parseD(t.start)) / 864e5) + 1;
+      if (n <= 90) for (let d = parseD(t.start); d <= parseD(t.end); d.setDate(d.getDate() + 1)) set.add(isoDate(d));
+    }
+    expensesOf(t.id).forEach(e => { if (e.currency === code) set.add(e.date); });
+    Object.keys(edit[code].dayRates).forEach(d => set.add(d));
+    return [...set].sort();
+  };
   const el = openSheet(`
     <h2><span>Exchange rates</span></h2>
-    <p class="hint" style="margin:-8px 4px 14px">1 ${t.currency} = ? ${t.home}. Days left blank use the trip rate. A rate set on an individual expense, or an “actually charged” amount, always wins.</p>
-    <div class="field"><label>Trip rate (default)</label><input class="inp" id="rd" inputmode="decimal" value="${t.rate}"></div>
-    <div class="field"><label style="display:flex;justify-content:space-between;align-items:center">By day <button class="btn ghost sm" id="fetchAll">Get rates for each day</button></label>
-      <div class="card" id="dayList">${days.length ? days.map(d => `<div class="kv" style="align-items:center"><span>${fmtDay(d)}</span><input class="inp" style="width:130px;text-align:right;min-height:40px;padding:8px 10px" inputmode="decimal" data-d="${d}" placeholder="${t.rate}" value="${dr[d] || ''}"></div>`).join('') : '<div class="kv"><span>Add trip dates or expenses to set daily rates.</span></div>'}</div>
-      <p class="hint" id="fetchMsg">Fetched rates are daily reference rates — your card or money changer may differ slightly. Future dates use today’s rate.</p></div>
+    ${cs.length > 1 ? `<div class="seg" id="rseg" style="display:flex;margin-bottom:12px">${cs.map(c => `<button data-c="${c.code}" style="flex:1">${c.code}</button>`).join('')}</div>` : ''}
+    <div id="rbody"></div>
     <div class="actions"><button class="btn ghost" id="cancel">Cancel</button><button class="btn" id="save">Save</button></div>`);
-  $('#cancel', el).onclick = () => closeSheet();
-  $('#fetchAll', el).onclick = async () => {
-    const b = $('#fetchAll', el); b.disabled = true; let ok = 0, fail = 0;
-    const inputs = $$('[data-d]', el);
-    for (const [i, inp] of inputs.entries()) {
-      $('#fetchMsg', el).textContent = `Fetching ${i + 1} of ${inputs.length}…`;
-      try { const r = await fetchRate(t.currency, t.home, inp.dataset.d); inp.value = r.rate; ok++; } catch { fail++; }
-    }
-    $('#fetchMsg', el).textContent = fail ? `Got ${ok} rate(s); ${fail} failed — check your connection or type them in.` : `Got ${ok} rate(s). Review and tap Save.`;
-    b.disabled = false;
+  const grab = () => {
+    const rd = $('#rd', el); if (!rd) return;
+    edit[cur].rate = rd.value.trim();
+    for (const inp of $$('[data-d]', el)) { const v = inp.value.trim(); if (v === '') delete edit[cur].dayRates[inp.dataset.d]; else edit[cur].dayRates[inp.dataset.d] = v; }
   };
+  const draw = () => {
+    $$('#rseg button', el).forEach(b => b.classList.toggle('on', b.dataset.c === cur));
+    const e = edit[cur], days = daysFor(cur);
+    $('#rbody', el).innerHTML = `
+      <p class="hint" style="margin:-4px 4px 14px">1 ${cur} = ? ${t.home}. Days left blank use the trip rate. A rate set on an individual expense, or an “actually charged” amount, always wins.</p>
+      <div class="field"><label>Trip rate for ${cur} (default)</label><input class="inp" id="rd" inputmode="decimal" value="${e.rate}"></div>
+      <div class="field"><label style="display:flex;justify-content:space-between;align-items:center">By day <button class="btn ghost sm" id="fetchAll">Get ${cur} rates for each day</button></label>
+        <div class="card" id="dayList">${days.length ? days.map(d => `<div class="kv" style="align-items:center"><span>${fmtDay(d)}${expensesOf(t.id).some(x => x.date === d && x.currency === cur) ? ' <small class="muted">•</small>' : ''}</span><input class="inp" style="width:130px;text-align:right;min-height:40px;padding:8px 10px" inputmode="decimal" data-d="${d}" placeholder="${e.rate}" value="${e.dayRates[d] || ''}"></div>`).join('') : '<div class="kv"><span>Add trip dates or expenses to set daily rates.</span></div>'}</div>
+        <p class="hint" id="fetchMsg">• = days with ${cur} expenses. Fetched rates are daily reference rates — your card or money changer may differ slightly. Future dates use today’s rate.</p></div>`;
+    $('#fetchAll', el).onclick = async () => {
+      const b = $('#fetchAll', el); b.disabled = true; let ok = 0, fail = 0;
+      const inputs = $$('[data-d]', el), code = cur;
+      for (const [i, inp] of inputs.entries()) {
+        if (cur !== code) break;
+        $('#fetchMsg', el).textContent = `Fetching ${i + 1} of ${inputs.length}…`;
+        try { const r = await fetchRate(code, t.home, inp.dataset.d); inp.value = r.rate; ok++; } catch { fail++; }
+      }
+      if (cur === code) { $('#fetchMsg', el).textContent = fail ? `Got ${ok} rate(s); ${fail} failed — check your connection or type them in.` : `Got ${ok} rate(s). Review and tap Save.`; b.disabled = false; }
+    };
+  };
+  $$('#rseg button', el).forEach(b => b.onclick = () => { grab(); cur = b.dataset.c; draw(); });
+  draw();
+  $('#cancel', el).onclick = () => closeSheet();
   $('#save', el).onclick = async () => {
-    const r = num($('#rd', el).value); if (!(r > 0)) return toast('Enter a trip rate');
-    const out = {};
-    for (const inp of $$('[data-d]', el)) { const v = inp.value.trim(); if (v === '') continue; const n = num(v); if (!(n > 0)) return toast(`Check the rate for ${fmtDay(inp.dataset.d)}`); out[inp.dataset.d] = n; }
-    t.rate = r; t.dayRates = out; await saveTrip(t);
+    grab();
+    for (const c of cs) {
+      const e = edit[c.code], r = num(e.rate);
+      if (!(r > 0)) { cur = c.code; draw(); return toast(`Enter a trip rate for ${c.code}`); }
+      const out = {};
+      for (const [d, v] of Object.entries(e.dayRates)) { const n = num(v); if (!(n > 0)) { cur = c.code; draw(); return toast(`Check the ${c.code} rate for ${fmtDay(d)}`); } out[d] = n; }
+      c.rate = r; c.dayRates = out;
+    }
+    await saveTrip(t);
     await closeSheetAndWait(); rerender(); toast('Rates saved');
   };
 }
@@ -872,20 +939,20 @@ function pickFiles({ camera = false, imagesOnly = false, single = false } = {}) 
 const ZERO_DEC = new Set(['JPY', 'KRW', 'VND', 'IDR', 'CLP', 'ISK', 'UGX', 'PYG']);
 const CUR_MARKS = { JPY: ['¥', '￥', '円'], CNY: ['¥', '￥', '元', 'rmb'], KRW: ['₩', '원'], THB: ['฿', 'บาท'], VND: ['₫', 'vnđ'], IDR: ['rp'], MYR: ['rm'],
   EUR: ['€'], GBP: ['£'], USD: ['us$'], TWD: ['nt$'], HKD: ['hk$'], PHP: ['₱'], INR: ['₹'], SGD: ['s$'], AUD: ['a$'], NZD: ['nz$'], CAD: ['c$'] };
-function ocrScript(t) {
-  const c = t.currency;
+function ocrScript(t, code) {
+  const c = code || defaultCur(t);
   if (c === 'JPY') return 'JAPANESE';
   if (c === 'KRW') return 'KOREAN';
   if (['CNY', 'TWD', 'HKD', 'MOP'].includes(c)) return 'CHINESE';
   return 'LATIN';
 }
-async function runOCR(file, t) {
+async function runOCR(file, t, code) {
   if (window.__testOCR) return window.__testOCR(file);
   if (!isNative) throw new Error('Receipt reading works in the Android app');
   const img = await compressImage(file, 2400, true);
   const FS = plug('Filesystem'), name = 'ocr-' + uid() + '.jpg';
   const w = await FS.writeFile({ path: name, data: await blobToB64(img), directory: 'CACHE' });
-  try { return await plug('TextRecognition').processImage({ path: w.uri, script: ocrScript(t) }); }
+  try { return await plug('TextRecognition').processImage({ path: w.uri, script: ocrScript(t, code) }); }
   finally { FS.deleteFile({ path: name, directory: 'CACHE' }).catch(() => {}); }
 }
 // Turn OCR output into visual rows (left-to-right text on the same line), top to bottom.
@@ -957,7 +1024,7 @@ function findDate(text, t) {
   const x = text.replace(/\s+/g, ' ');
   for (const m of x.matchAll(/(?:令和|R)\s?(\d{1,2})\s?[年.\/]\s?(\d{1,2})\s?[月.\/]\s?(\d{1,2})/g)) add(2018 + +m[1], m[2], m[3]);
   for (const m of x.matchAll(/(\d{4})\s?[\/\-.年]\s?(\d{1,2})\s?[\/\-.月]\s?(\d{1,2})/g)) add(m[1], m[2], m[3]);
-  const us = t.currency === 'USD' || t.home === 'USD';
+  const us = tripCodes(t).includes('USD');
   for (const m of x.matchAll(/(?<!\d)(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2}|\d{4})(?!\d)/g)) us ? add(m[3], m[1], m[2]) : add(m[3], m[2], m[1]);
   for (const m of x.toLowerCase().matchAll(/(\d{1,2})(?:st|nd|rd|th)?[\s\-]*(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?[\s\-,']*(\d{4}|\d{2})(?!\d)/g)) add(m[3], MONTHS[m[2]], m[1]);
   for (const m of x.toLowerCase().matchAll(/(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?\s*(\d{1,2}),?\s*(\d{4})/g)) add(m[3], MONTHS[m[1]], m[2]);
@@ -978,17 +1045,19 @@ function findMerchant(rows) {
   }
   return null;
 }
-function detectCurrency(text, t) {
+function detectCurrency(text, t, fallback = defaultCur(t)) {
   const x = text.toLowerCase();
   const has = c => new RegExp('\\b' + c.toLowerCase() + '\\b').test(x) || (CUR_MARKS[c] || []).some(m => x.includes(m));
-  const tripHit = t.currency !== t.home && has(t.currency), homeHit = has(t.home);
-  if (homeHit && !tripHit) return t.home;
-  return t.currency;
+  const foreign = tripCurs(t).map(c => c.code).filter(has);
+  if (foreign.includes(fallback)) return fallback;
+  if (foreign.length) return foreign[0];
+  if (has(t.home)) return t.home;
+  return fallback;
 }
-function parseReceipt(res, t) {
+function parseReceipt(res, t, code = defaultCur(t)) {
   const rows = ocrRows(res);
   const text = rows.join('\n');
-  const currency = detectCurrency(text, t);
+  const currency = detectCurrency(text, t, code);
   let amount = null, how = '';
   const totals = [];
   rows.forEach((r, i) => {
@@ -1033,7 +1102,7 @@ async function geminiCall(model, body, ms = 60000, signal) {
   return j;
 }
 const geminiText = j => ((j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || []).filter(p => p.text && !p.thought).map(p => p.text).join('');
-async function geminiReceipt(file, t, status = () => {}, signal) {
+async function geminiReceipt(file, t, status = () => {}, signal, code = defaultCur(t)) {
   status('Preparing photo…');
   const size = GEMINI_SIZES.find(x => x[0] === (S.settings.geminiSize || 'auto')) || GEMINI_SIZES[0];
   const img = size[2] ? await compressImage(file, size[2], true, size[3]) : file;
@@ -1048,7 +1117,7 @@ async function geminiReceipt(file, t, status = () => {}, signal) {
     charged_home: { type: 'NUMBER', description: `Only if the slip shows the amount charged in ${t.home} (e.g. a card slip with currency conversion): that ${t.home} amount. Otherwise 0.` },
     items: { type: 'ARRAY', description: 'Main line items, names in short English.', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, amount: { type: 'NUMBER' } }, required: ['name'] } },
   }, required: ['merchant', 'total', 'currency', 'date', 'category'] };
-  const prompt = `Read this receipt from a trip for an expense tracker. Trip currency: ${t.currency}. Home currency: ${t.home}.${t.start ? ` Trip dates: ${t.start} to ${t.end || t.start}.` : ''} Categories: ${cats.map(id => `${id} (${catOf(id).name})`).join(', ')}. Be precise with numbers and never guess a total that isn't on the receipt.`;
+  const prompt = `Read this receipt from a trip for an expense tracker. Currencies used on this trip: ${tripCurs(t).map(c => c.code).join(', ') || 'none besides home'} (the current one is probably ${code}). Home currency: ${t.home}.${t.start ? ` Trip dates: ${t.start} to ${t.end || t.start}.` : ''} Categories: ${cats.map(id => `${id} (${catOf(id).name})`).join(', ')}. Be precise with numbers and never guess a total that isn't on the receipt.`;
   const body = {
     contents: [{ role: 'user', parts: [{ inline_data: { mime_type: img.type || 'image/jpeg', data: await blobToB64(img) } }, { text: prompt }] }],
     generationConfig: { responseMimeType: 'application/json', responseSchema: schema },
@@ -1071,7 +1140,7 @@ async function geminiReceipt(file, t, status = () => {}, signal) {
   const txt = geminiText(j);
   let d = null; try { d = JSON.parse(txt); } catch { const m = txt.match(/\{[\s\S]*\}/); try { d = m ? JSON.parse(m[0]) : null; } catch {} }
   if (!d) throw new Error((j.promptFeedback && j.promptFeedback.blockReason) ? 'Gemini declined to read this image' : 'Gemini didn’t return receipt details');
-  const cur = String(d.currency || t.currency).toUpperCase().trim();
+  const cur = String(d.currency || code).toUpperCase().trim();
   const items = Array.isArray(d.items) ? d.items.filter(i => i && i.name) : [];
   const amount = +d.total > 0 ? (ZERO_DEC.has(cur) ? Math.round(+d.total) : round2(+d.total)) : null;
   return {
@@ -1103,19 +1172,21 @@ function expenseSheet(t, exp) {
   const isNew = !exp;
   const me = t.members[0].id, multi = t.members.length > 1;
   const f = exp ? JSON.parse(JSON.stringify(exp)) : {
-    id: uid(), tripId: t.id, kind: 'expense', title: '', amount: '', currency: t.currency, homeAmount: '',
+    id: uid(), tripId: t.id, kind: 'expense', title: '', amount: '', currency: defaultCur(t), homeAmount: '',
     category: S.cat || 'food', date: (t.start && t.end && today() >= t.start && today() <= t.end) || !t.start ? today() : t.start,
     paidBy: me, split: { mode: 'equal', ids: t.members.map(m => m.id) }, notes: '', receipts: [], createdAt: Date.now(),
   };
   if (!f.split) f.split = { mode: 'equal', ids: [me] };
   const added = []; const removed = []; const urls = [];
-  const foreignTrip = t.currency !== t.home;
+  const foreignTrip = tripCurs(t).length > 0;
+  const codes = tripCodes(t);
+  if (!codes.includes(f.currency)) codes.unshift(f.currency);
   const el = openSheet(`
     <h2><span>${isNew ? 'Add expense' : 'Edit expense'}</span></h2>
     <div class="row2 field" id="scanRow"><button class="btn ghost sm" id="scanCam" style="padding:10px">📷 Scan receipt</button><button class="btn ghost sm" id="scanGal" style="padding:10px">🖼️ Receipt from gallery</button></div>
     <div id="scanMsg"></div>
     <div class="field"><div class="amtbox"><input id="ea" inputmode="decimal" placeholder="0.00" value="${f.amount === '' || f.review ? '' : f.amount}">
-      ${foreignTrip ? `<div class="seg" id="cur"><button data-c="${t.currency}">${t.currency}</button><button data-c="${t.home}">${t.home}</button></div>` : `<b class="muted">${t.home}</b>`}</div>
+      ${foreignTrip ? `<div class="seg" id="cur">${codes.map(c => `<button data-c="${c}">${c}</button>`).join('')}</div>` : `<b class="muted">${t.home}</b>`}</div>
       <div id="conv"><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
     <div class="field"><input class="inp" id="et" placeholder="What was it? (e.g. Ichiran ramen)" value="${esc(f.title)}"></div>
     <div class="field"><label>Category</label><div class="cats">${S.settings.categories.map(c => `<button class="cat ${f.category === c.id ? 'on' : ''}" data-cat="${c.id}"><i>${c.icon}</i>${esc(c.name)}</button>`).join('')}</div></div>
@@ -1132,8 +1203,8 @@ function expenseSheet(t, exp) {
   if (f.rate === undefined) f.rate = '';
   let advOpen = f.rate !== '' || f.homeAmount !== '';
   const curDate = () => $('#ed', el).value || f.date;
-  const effRate = () => +f.rate > 0 ? +f.rate : (dayRate(t, curDate()) || t.rate);
-  const baseSrc = () => dayRate(t, curDate()) ? 'rate for ' + fmtDay(curDate()) : 'trip rate';
+  const effRate = () => +f.rate > 0 ? +f.rate : baseRate(t, f.currency, curDate());
+  const baseSrc = () => dayRate(t, curDate(), f.currency) ? `${f.currency} rate for ${fmtDay(curDate())}` : `trip rate for ${f.currency}`;
   const drawConvLine = () => {
     const line = $('#convLine', el);
     if (!foreignTrip || f.currency === t.home) { line.innerHTML = ''; $('#adv', el).innerHTML = ''; return; }
@@ -1142,14 +1213,14 @@ function expenseSheet(t, exp) {
     line.innerHTML = charged ? `Charged ${fmt(+f.homeAmount, t.home)}${isFinite(a) && a > 0 ? ` (≈ ${+(f.homeAmount / a).toPrecision(4)} per ${f.currency})` : ''}`
       : `≈ ${fmt(isFinite(a) ? a * r : 0, t.home)} at ${r} (${+f.rate > 0 ? 'this expense' : baseSrc()})`;
     if (!advOpen) { line.innerHTML += ` · <a href="#" id="advBtn">Adjust rate</a>`; $('#advBtn', line).onclick = ev => { ev.preventDefault(); advOpen = true; drawAdv(); drawConvLine(); }; }
-    const eh = $('#eh', el); if (eh) eh.placeholder = isFinite(a) && a > 0 ? (a * (+f.rate > 0 ? +f.rate : (dayRate(t, curDate()) || t.rate))).toFixed(2) : '';
-    const er = $('#er', el); if (er) er.placeholder = String(dayRate(t, curDate()) || t.rate);
+    const eh = $('#eh', el); if (eh) eh.placeholder = isFinite(a) && a > 0 ? (a * effRate()).toFixed(2) : '';
+    const er = $('#er', el); if (er) er.placeholder = String(baseRate(t, f.currency, curDate()));
   };
   const drawAdv = () => {
     const box = $('#adv', el);
     if (!advOpen || !foreignTrip || f.currency === t.home) { box.innerHTML = ''; return; }
     box.innerHTML = `<div class="card" style="padding:12px;margin-top:8px">
-      <label class="flabel">Rate for this expense (1 ${t.currency} = ? ${t.home})</label>
+      <label class="flabel">Rate for this expense (1 ${f.currency} = ? ${t.home})</label>
       <div class="row2"><input class="inp" id="er" inputmode="decimal" value="${f.rate === '' ? '' : f.rate}"><button class="btn ghost" id="erFetch" style="flex:none">Rate on this date</button></div>
       <p class="hint">Leave blank to use the ${esc(baseSrc())}.</p>
       <label class="flabel" style="margin-top:12px">Or: actually charged (${t.home})</label>
@@ -1159,7 +1230,7 @@ function expenseSheet(t, exp) {
     $('#eh', el).oninput = () => { const v = $('#eh', el).value.trim(); f.homeAmount = v === '' ? '' : num(v); drawConvLine(); };
     $('#erFetch', el).onclick = async () => {
       const b = $('#erFetch', el); b.disabled = true; b.textContent = '…';
-      try { const r = await fetchRate(t.currency, t.home, curDate()); f.rate = r.rate; $('#er', el).value = r.rate; toast(`1 ${t.currency} = ${r.rate} ${t.home} on ${r.date}`); drawConvLine(); }
+      try { const r = await fetchRate(f.currency, t.home, curDate()); f.rate = r.rate; $('#er', el).value = r.rate; toast(`1 ${f.currency} = ${r.rate} ${t.home} on ${r.date}`); drawConvLine(); }
       catch { toast('Couldn’t fetch a rate — type it in'); }
       b.disabled = false; b.textContent = 'Rate on this date';
     };
@@ -1167,7 +1238,7 @@ function expenseSheet(t, exp) {
   };
   const cur = $('#cur', el);
   const drawCur = () => cur && $$('button', cur).forEach(b => b.classList.toggle('on', b.dataset.c === f.currency));
-  if (cur) $$('button', cur).forEach(b => b.onclick = () => { f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); });
+  if (cur) $$('button', cur).forEach(b => b.onclick = () => { if (f.currency !== b.dataset.c) f.rate = ''; f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); });
   drawCur(); drawAdv(); drawConvLine();
   amtEl.oninput = () => { drawConvLine(); drawSplit(true); };
   $('#ed', el).addEventListener('change', drawConvLine);
@@ -1270,8 +1341,8 @@ function expenseSheet(t, exp) {
     el.scrollTo({ top: 0, behavior: 'smooth' });
     let r;
     try {
-      if (eng === 'gemini') r = await geminiReceipt(file, t, status, ctrl.signal);
-      else r = parseReceipt(await runOCR(file, t), t);
+      if (eng === 'gemini') r = await geminiReceipt(file, t, status, ctrl.signal, f.currency);
+      else r = parseReceipt(await runOCR(file, t, f.currency), t, f.currency);
       if (ctrl.signal.aborted) throw new DOMException('aborted', 'AbortError');
     }
     catch (e) {
@@ -1285,7 +1356,7 @@ function expenseSheet(t, exp) {
     done = true; clearInterval(tick); setScanBusy(false); if (reading && reading.ctrl === ctrl) reading = null;
     const took = ((Date.now() - t0) / 1000).toFixed(1);
     const got = [];
-    if (r.currency !== f.currency && (r.currency === t.home || r.currency === t.currency)) { f.currency = r.currency; drawCur(); got.push(r.currency); }
+    if (r.currency !== f.currency && tripCodes(t).includes(r.currency)) { f.currency = r.currency; f.rate = ''; drawCur(); got.push(r.currency); }
     if (r.amount) { amtEl.value = r.amount; got.push('amount'); }
     if (r.title && (!$('#et', el).value.trim() || lastScan.filledTitle === $('#et', el).value)) { $('#et', el).value = r.title; lastScan.filledTitle = r.title; got.push('name'); }
     if (r.date) { $('#ed', el).value = r.date; got.push('date'); }
@@ -1347,6 +1418,7 @@ function expenseSheet(t, exp) {
     for (const r of added) await db.put('receipts', { id: r.id, expenseId: f.id, blob: r.blob });
     f.receipts = [...f.receipts.filter(r => !removed.includes(r.id)), ...added.map(r => ({ id: r.id, type: r.type, name: r.name }))];
     await saveExpense(f);
+    if (isNew && f.currency !== t.home && t.lastCur !== f.currency) { t.lastCur = f.currency; await saveTrip(t); }
     await closeSheetAndWait(); rerender(); toast(isNew ? 'Expense added' : 'Saved');
   };
   if (isNew) setTimeout(() => amtEl.focus(), 300);
@@ -1427,6 +1499,7 @@ async function restore() {
   for (const r of data.receipts) await db.put('receipts', { id: r.id, expenseId: r.expenseId, blob: b64ToBlob(r.data, r.type) });
   S.settings = { ...S.settings, ...data.settings, geminiKey: S.settings.geminiKey, tgToken: S.settings.tgToken, tgOffset: S.settings.tgOffset, tgBotName: S.settings.tgBotName }; await saveSettings();
   S.trips = data.trips; S.expenses = data.expenses;
+  for (const t of S.trips) if (migrateTrip(t)) await db.put('trips', t);
   toast('Backup restored'); rerender();
 }
 
@@ -1484,7 +1557,8 @@ const TG_AMT = /^\s*(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|rm|rp|[
 const tgStartsWithAmount = s => { const m = String(s || '').match(TG_AMT); return !!(m && m[2] && (m.index === 0)); };
 function tgParse(text, t, sender) {
   let s = ' ' + String(text || '').replace(/\s+/g, ' ').trim() + ' ';
-  const out = { amount: null, currency: t.currency, paidBy: sender.id, splitIds: t.members.map(m => m.id), category: null, title: '', warn: '' };
+  const def = defaultCur(t), allowed = tripCodes(t);
+  const out = { amount: null, currency: def, explicitCur: false, paidBy: sender.id, splitIds: t.members.map(m => m.id), category: null, title: '', warn: '' };
   // #category
   s = s.replace(/#(\S+)/g, (_, tag) => { const c = S.settings.categories.find(c => c.id === tag.toLowerCase() || c.name.toLowerCase() === tag.toLowerCase()); if (c) { out.category = c.id; return ' '; } return ' ' + tag + ' '; });
   const findMem = n => { n = n.toLowerCase().replace(/^@/, ''); if (n === 'me' || n === 'i') return sender; return t.members.find(m => m.name.toLowerCase() === n) || t.members.find(m => m.name.toLowerCase().startsWith(n)); };
@@ -1507,17 +1581,18 @@ function tgParse(text, t, sender) {
   if (m) {
     let cur = null;
     const pre = (m[1] || '').toLowerCase(), post = (m[4] || '').toLowerCase();
-    const code = c => { const u = c.toUpperCase(); return /^[A-Z]{3}$/.test(u) && (CURRENCIES.includes(u) || u === t.home || u === t.currency) ? u : null; };
+    const code = c => { const u = c.toUpperCase(); return /^[A-Z]{3}$/.test(u) && (CURRENCIES.includes(u) || allowed.includes(u)) ? u : null; };
     if (pre) cur = TG_CUR[pre] !== undefined ? TG_CUR[pre] : code(pre);
     if (!cur && post) cur = TG_CUR[post] !== undefined ? TG_CUR[post] : code(post);
-    if (pre === '$' && !cur) cur = ['SGD', 'USD', 'AUD', 'HKD', 'TWD', 'NZD', 'CAD'].includes(t.currency) ? t.currency : t.home;
-    if ((cur === 'JPY' || cur === 'CNY') && (t.currency === 'JPY' || t.currency === 'CNY')) cur = t.currency;
-    let v = parseMoney(m[2], cur || t.currency);
+    if (pre === '$' && !cur) { const dollars = ['SGD', 'USD', 'AUD', 'HKD', 'TWD', 'NZD', 'CAD']; cur = dollars.includes(def) ? def : (allowed.find(c => dollars.includes(c) && c !== t.home) || t.home); }
+    if ((cur === 'JPY' || cur === 'CNY') && !allowed.includes(cur)) { const sib = cur === 'JPY' ? 'CNY' : 'JPY'; if (allowed.includes(sib)) cur = sib; }
+    let v = parseMoney(m[2], cur || def);
     if (m[3]) v *= 1000;
     if (v > 0) {
       out.amount = v;
-      if (cur && cur !== t.currency && cur !== t.home) { out.warn = `I can only record ${t.currency} or ${t.home}, so I saved it as ${t.currency} — check it.`; cur = t.currency; }
-      out.currency = cur || t.currency;
+      if (cur && !allowed.includes(cur)) { out.badCur = cur; cur = def; }
+      else if (cur) out.explicitCur = true;
+      out.currency = cur || def;
       const used = m[0]; const keepPost = post && !(TG_CUR[post] !== undefined || code(post)) ? ' ' + m[4] : '';
       s = s.replace(used, ' ' + keepPost + ' ');
     }
@@ -1530,11 +1605,11 @@ function tgParse(text, t, sender) {
   return out;
 }
 function tgHelp(t) {
-  const ex = t ? fmt(t.currency === 'JPY' ? 3200 : 25, t.currency) : '25';
+  const dc = t ? defaultCur(t) : '';
   return `🧾 Trip Ledger${t ? ` — “${t.name}”` : ''}
 
 Add an expense you paid (split with everyone):
-  ${t && t.currency === 'JPY' ? '3200' : '25'} ramen
+  ${ZERO_DEC.has(dc) ? '3200' : '25'} ramen  (in ${dc || 'the trip currency'} — or add a code, e.g. 15000 KRW)
   /add 45 taxi for me — only you
   /add 120 dinner with Alex — you and Alex
   /add 60 SGD hotel paid by Ben  #hotel
@@ -1603,6 +1678,7 @@ async function tgHandle(u) {
   }
   // an expense: /add …, an amount-first message, or a receipt photo
   const p = tgParse(arg.replace(/^(r|receipt)\b/i, ''), t, mem);
+  if (p.badCur) { await tgSay(m.chat.id, `${hi}⚠️ ${p.badCur} isn’t one of this trip’s currencies (${tripCodes(t).join(', ')}), so I didn’t save it. Ask ${tgN(t, t.members[0].id)} to add ${p.badCur} to the trip, then send it again.`, m.message_id); return 1; }
   const e = {
     id: uid(), tripId: t.id, kind: 'expense', title: p.title, amount: p.amount || 0, currency: p.currency, homeAmount: '', rate: '',
     category: p.category, date: isoDate(new Date(m.date * 1000)), paidBy: p.paidBy, split: { mode: 'equal', ids: p.splitIds },
@@ -1619,8 +1695,8 @@ async function tgHandle(u) {
       if (!p.amount) {
         const useGem = S.settings.ocrEngine === 'gemini' && (S.settings.geminiKey || '').trim();
         try {
-          const r = useGem ? await geminiReceipt(blob, t) : parseReceipt(await runOCR(blob, t), t);
-          if (r.amount) { e.amount = r.amount; if (r.currency === t.home || r.currency === t.currency) e.currency = r.currency; }
+          const r = useGem ? await geminiReceipt(blob, t, undefined, undefined, e.currency) : parseReceipt(await runOCR(blob, t, e.currency), t, e.currency);
+          if (r.amount) { e.amount = r.amount; if (tripCodes(t).includes(r.currency)) e.currency = r.currency; }
           if (r.title && !e.title) e.title = r.title;
           if (r.date) e.date = r.date;
           if (r.category && !/#/.test(arg)) e.category = r.category;
@@ -1634,6 +1710,7 @@ async function tgHandle(u) {
   if (!(e.amount > 0)) { e.amount = 0; e.review = true; }
   if (!e.title) e.title = catOf(e.category).name;
   await saveExpense(e);
+  if ((p.explicitCur || e.currency !== p.currency) && e.currency !== t.home && t.lastCur !== e.currency) { t.lastCur = e.currency; await saveTrip(t); }
   const n = e.split.ids.length;
   const splitTxt = n === t.members.length ? (n > 1 ? `split ${n} ways` : '') : n === 1 ? `for ${tgN(t, e.split.ids[0])}` : `split between ${e.split.ids.map(id => tgN(t, id)).join(', ')}`;
   const msg = e.review
@@ -1814,6 +1891,7 @@ async function renderSettings() {
     await db.open();
     const [trips, expenses, settings] = await Promise.all([db.all('trips'), db.all('expenses'), db.get('kv', 'settings')]);
     S.trips = trips; S.expenses = expenses;
+    for (const t of S.trips) if (migrateTrip(t)) await db.put('trips', t);
     if (settings) S.settings = { ...S.settings, ...settings };
     if ('claudeKey' in S.settings || 'claudeModel' in S.settings || S.settings.ocrEngine === 'claude') {
       delete S.settings.claudeKey; delete S.settings.claudeModel; if (S.settings.ocrEngine === 'claude') S.settings.ocrEngine = 'device'; await saveSettings();

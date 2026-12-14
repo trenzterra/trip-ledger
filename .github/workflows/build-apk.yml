@@ -43,6 +43,7 @@ jobs:
         with:
           name: TripLedger-apk
           path: TripLedger.apk
+          retention-days: 3
 
       - name: Publish as a release (easy download on your phone)
         uses: softprops/action-gh-release@v2

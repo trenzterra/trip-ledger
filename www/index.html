@@ -1902,7 +1902,8 @@ async function tgSplitCmd(t, m, mem, arg, hi) {
   }
   if (sc.unknown.length) { await tgSay(m.chat.id, `${hi}I don’t know ${sc.unknown.join(', ')} yet — they need to send /join here first.`, m.message_id); return 0; }
   if (!sc.ids || !sc.ids.length) {
-    await tgSay(m.chat.id, `${hi}Who should “${e.title}” be split with? e.g.\n/split with Alex — ${tgN(t, e.paidBy)} (who paid) and Alex\n/split Alex Ben — just them\n/split paid by Ben between Alex and Bella\n/split except Ben\n/split everyone\n\nPeople on this trip: ${t.members.map(x => tgN(t, x.id)).join(', ')}`, m.message_id); return 0;
+    const others = t.members.filter(x => x.id !== e.paidBy).map(x => tgN(t, x.id)), exN = others.length ? others : ['Alex', 'Ben'];
+    await tgSay(m.chat.id, `${hi}Who should “${e.title}” be split with? e.g.\n/split with ${exN[0]} — ${tgN(t, e.paidBy)} (who paid) and ${exN[0]}\n/split ${exN.slice(0, 2).join(' ')} — just them\n/split except ${exN[exN.length - 1]}\n/split paid by ${exN[0]} between ${exN.slice(-2).join(' and ')}\n/split everyone\n\nPeople on this trip: ${t.members.map(x => tgN(t, x.id)).join(', ')}`, m.message_id); return 0;
   }
   e.split = { mode: 'equal', ids: sc.ids };
   if (pb.id) e.paidBy = pb.id;

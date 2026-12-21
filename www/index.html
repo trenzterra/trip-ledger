@@ -1779,9 +1779,22 @@ function tgFindMember(t, sender, word) {
   if (w.length >= 3) { const pre = t.members.filter(m => names(m).some(n => n.startsWith(w))); if (pre.length === 1) return pre[0]; }
   return null;
 }
+// "paid by Ben", "Ben paid", "paid by @ben", "paid by me" -> { id, rest }
+function tgPaidBy(text, t, sender) {
+  let id = null, unknown = null;
+  let rest = String(text || '').replace(/(^|[\s,;])(?:paid\s+by|payer:?|by)\s+(@?[\p{L}\d_]+(?:\s+[\p{L}]\.)?)/iu, (all, pre, n) => {
+    if (/^by$/i.test(all.trim().split(/\s+/)[0]) && !/paid|payer/i.test(all)) { const m0 = tgFindMember(t, sender, n); if (!m0) return all; id = m0.id; return pre + ' '; }
+    const m = tgFindMember(t, sender, n);
+    if (m) { id = m.id; return pre + ' '; }
+    if (n.startsWith('@')) { unknown = n; return pre + ' '; }
+    return all;
+  });
+  if (!id && !unknown) rest = rest.replace(/(^|[\s,;])(@?[\p{L}\d_]+)\s+paid\b(?!\s+by)/iu, (all, pre, n) => { const m = tgFindMember(t, sender, n); if (m) { id = m.id; return pre + ' '; } return all; });
+  return { id, unknown, rest };
+}
 // Pull "split with Alex", "for me", "between Alex & Ben", "except Ben", "with @alex" … out of a message.
 // Only words that are trip members are taken, so "gift for mom" or "coffee with milk" stay in the description.
-function tgSplitClause(text, t, sender) {
+function tgSplitClause(text, t, sender, payerId = sender.id) {
   const ALL = new Set(['all', 'everyone', 'everybody', 'us', 'group', 'everybody', 'all of us']);
   const SEP = new Set([',', '&', 'and', 'n', '+', 'plus']);
   const KW = [['split with', 'with'], ['split between', 'only'], ['split among', 'only'], ['shared with', 'with'], ['share with', 'with'], ['but not', 'except'],
@@ -1813,7 +1826,7 @@ function tgSplitClause(text, t, sender) {
   let ids = null;
   if (found && (include.size || allFlag || exclude.size)) {
     const base = allFlag || !include.size ? new Set(t.members.map(m => m.id)) : new Set(include);
-    if (withSender && !allFlag) base.add(sender.id);
+    if (withSender && !allFlag) base.add(payerId); // "with Alex" = whoever paid + Alex
     exclude.forEach(id => base.delete(id));
     ids = t.members.map(m => m.id).filter(id => base.has(id));
   }
@@ -1825,11 +1838,14 @@ function tgParse(text, t, sender) {
   const out = { amount: null, currency: def, explicitCur: false, paidBy: sender.id, splitIds: t.members.map(m => m.id), category: null, title: '', warn: '' };
   // #category
   s = s.replace(/#(\S+)/g, (_, tag) => { const c = S.settings.categories.find(c => c.id === tag.toLowerCase() || c.name.toLowerCase() === tag.toLowerCase()); if (c) { out.category = c.id; return ' '; } return ' ' + tag + ' '; });
-  // paid by X
-  s = s.replace(/\bpaid by\s+(@?[\p{L}\d_]+)/iu, (all, n) => { const m = tgFindMember(t, sender, n); if (m) { out.paidBy = m.id; return ' '; } return all; });
-  // who to split with: "for me", "with Alex", "between Alex & Ben", "except Ben", "@alex @ben" …
-  const sc = tgSplitClause(s, t, sender);
+  // who paid: "paid by Ben", "Ben paid"
+  const pb = tgPaidBy(s, t, sender);
+  if (pb.id) out.paidBy = pb.id;
+  s = ' ' + pb.rest + ' ';
+  // who to split with: "for me", "with Alex", "split between Alex and Bella", "except Ben", "@alex @ben" …
+  const sc = tgSplitClause(s, t, sender, out.paidBy);
   if (sc.ids) { if (sc.ids.length) out.splitIds = sc.ids; else out.warn = 'That split left nobody in it, so I split it with everyone.'; }
+  if (pb.unknown) sc.unknown.unshift(pb.unknown);
   if (sc.unknown.length) out.warn = `I don’t know ${sc.unknown.join(', ')} yet — they need to send /join in this group first. ${sc.ids && sc.ids.length ? '' : 'Split with everyone for now; '}fix it with /split once they’ve joined.`;
   out.unknown = sc.unknown;
   s = ' ' + sc.rest + ' ';
@@ -1875,16 +1891,24 @@ async function tgSplitCmd(t, m, mem, arg, hi) {
     const who = [...new Set([tgN(t, e.paidBy), e.via && e.via.name, tgN(t, owner.id)].filter(Boolean))];
     await tgSay(m.chat.id, `Only ${who.slice(0, -1).join(', ')}${who.length > 1 ? ' or ' : ''}${who[who.length - 1]} can change how “${e.title}” is split.`, m.message_id); return 0;
   }
-  const a = arg.trim();
-  const sc = tgSplitClause(/^(with|for|between|among|except|excluding|without|but not|split)\b/i.test(a) ? a : 'split ' + a, t, mem);
+  const pb = tgPaidBy(arg.trim(), t, mem);
+  if (pb.unknown) { await tgSay(m.chat.id, `${hi}I don’t know ${pb.unknown} yet — they need to send /join here first.`, m.message_id); return 0; }
+  const payer = pb.id || e.paidBy;
+  const a = pb.rest.replace(/^[\s,;]+|[\s,;]+$/g, '').replace(/\s+/g, ' ');
+  const sc = a ? tgSplitClause(/^(with|for|between|among|except|excluding|without|but not|split|shared|share)\b/i.test(a) ? a : 'split ' + a, t, mem, payer) : { ids: null, unknown: [] };
+  if (pb.id && !sc.ids && !sc.unknown.length) {
+    e.paidBy = pb.id; await saveExpense(e);
+    await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now paid by ${tgN(t, pb.id)}.`, m.message_id); return 1;
+  }
   if (sc.unknown.length) { await tgSay(m.chat.id, `${hi}I don’t know ${sc.unknown.join(', ')} yet — they need to send /join here first.`, m.message_id); return 0; }
   if (!sc.ids || !sc.ids.length) {
-    await tgSay(m.chat.id, `${hi}Who should “${e.title}” be split with? e.g.\n/split with Alex — you and Alex\n/split Alex Ben — just them\n/split except Ben\n/split everyone\n\nPeople on this trip: ${t.members.map(x => tgN(t, x.id)).join(', ')}`, m.message_id); return 0;
+    await tgSay(m.chat.id, `${hi}Who should “${e.title}” be split with? e.g.\n/split with Alex — ${tgN(t, e.paidBy)} (who paid) and Alex\n/split Alex Ben — just them\n/split paid by Ben between Alex and Bella\n/split except Ben\n/split everyone\n\nPeople on this trip: ${t.members.map(x => tgN(t, x.id)).join(', ')}`, m.message_id); return 0;
   }
   e.split = { mode: 'equal', ids: sc.ids };
+  if (pb.id) e.paidBy = pb.id;
   await saveExpense(e);
   const n = sc.ids.length, each = homeAmt(e, t) / n;
-  await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now ${n === t.members.length ? `split ${n} ways` : n === 1 ? `for ${tgN(t, sc.ids[0])} only` : `split between ${sc.ids.map(id => tgN(t, id)).join(', ')}`} — ${fmtX(each, t.home)} each.`, m.message_id);
+  await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now ${pb.id ? `paid by ${tgN(t, pb.id)}, ` : ''}${n === t.members.length ? `split ${n} ways` : n === 1 ? `for ${tgN(t, sc.ids[0])} only` : `split between ${sc.ids.map(id => tgN(t, id)).join(', ')}`} — ${fmtX(each, t.home)} each.`, m.message_id);
   return 1;
 }
 function tgHelp(t) {
@@ -1901,8 +1925,10 @@ Who to split with (anywhere in the message; default is everyone):
   /add 300 tickets except Ben — everyone but Ben
   @mentions work too: /add 80 lunch with @alex
   /add 60 SGD hotel paid by Ben  #hotel
+  /add 120 dinner paid by Ben, split between Alex and Bella
 Change it later: reply to the expense (or my ✓) with
   /split with Alex · /split Alex Ben · /split except Ben · /split everyone
+  /split paid by Ben between Alex and Bella
 Receipt: send a photo with the caption /add (or send it to me privately) and I'll read it.
 
 /balance — who pays whom

@@ -1744,7 +1744,11 @@ function tgTripForUser(uid) {
 }
 async function tgMember(t, from) {
   let m = t.members.find(x => x.tg === from.id);
-  if (m) return { m, isNew: false };
+  if (m) {
+    const user = from.username || '';
+    if ((m.tgUser || '') !== user || (!m.tgName && from.first_name)) { m.tgUser = user; if (!m.tgName) m.tgName = from.first_name; await saveTrip(t); }
+    return { m, isNew: false };
+  }
   const first = (from.first_name || from.username || 'Friend').trim();
   m = t.members.find(x => !x.tg && x.name.trim().toLowerCase() === first.toLowerCase());
   let isNew = false;
@@ -1754,32 +1758,81 @@ async function tgMember(t, from) {
     if (t.members.some(x => x.name.toLowerCase() === name.toLowerCase())) name = first + (from.last_name ? ' ' + from.last_name[0] + '.' : ' (' + (from.username || from.id) + ')');
     m = { id: uid(), name, tg: from.id }; t.members.push(m); isNew = true;
   }
+  m.tgUser = from.username || ''; if (!m.tgName) m.tgName = from.first_name || m.name;
   await saveTrip(t);
   return { m, isNew };
 }
 const TG_CUR = { 's$': 'SGD', 'us$': 'USD', '$': null, '¥': 'JPY', '￥': 'JPY', '円': 'JPY', '元': 'CNY', '€': 'EUR', '£': 'GBP', '₩': 'KRW', '원': 'KRW', '฿': 'THB', 'บาท': 'THB', '₫': 'VND', '₱': 'PHP', '₹': 'INR', 'rm': 'MYR', 'rp': 'IDR', 'nt$': 'TWD', 'hk$': 'HKD', 'a$': 'AUD' };
 const TG_AMT = /^\s*(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|rm|rp|[a-z]{3}(?=\s*\d))?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k\b)?\s*(円|元|원|บาท|[a-z]{3}\b)?/i;
 const tgStartsWithAmount = s => { const m = String(s || '').match(TG_AMT); return !!(m && m[2] && (m.index === 0)); };
+// Find a trip member from a word in a message: "@tg12345" (a mention of someone without a username),
+// "@username", their name in the app, or their Telegram first name. Prefix matches only when unambiguous.
+function tgFindMember(t, sender, word) {
+  const w = String(word || '').toLowerCase().replace(/[.,!?;:)(]+$/g, '').replace(/^[(]+/, '');
+  if (!w) return null;
+  if (['me', 'i', 'myself', 'mine'].includes(w)) return sender;
+  const id = w.match(/^@tg(\d+)$/); if (id) return t.members.find(m => String(m.tg) === id[1]) || null;
+  if (w.startsWith('@')) { const u = w.slice(1); return t.members.find(m => (m.tgUser || '').toLowerCase() === u) || null; }
+  const names = m => [m.name, m.tgName].filter(Boolean).map(x => x.toLowerCase());
+  const exact = t.members.filter(m => names(m).includes(w) || names(m).some(n => n.split(/\s+/)[0] === w));
+  if (exact.length === 1) return exact[0];
+  if (w.length >= 3) { const pre = t.members.filter(m => names(m).some(n => n.startsWith(w))); if (pre.length === 1) return pre[0]; }
+  return null;
+}
+// Pull "split with Alex", "for me", "between Alex & Ben", "except Ben", "with @alex" … out of a message.
+// Only words that are trip members are taken, so "gift for mom" or "coffee with milk" stay in the description.
+function tgSplitClause(text, t, sender) {
+  const ALL = new Set(['all', 'everyone', 'everybody', 'us', 'group', 'everybody', 'all of us']);
+  const SEP = new Set([',', '&', 'and', 'n', '+', 'plus']);
+  const KW = [['split with', 'with'], ['split between', 'only'], ['split among', 'only'], ['shared with', 'with'], ['share with', 'with'], ['but not', 'except'],
+    ['split', 'only'], ['between', 'only'], ['among', 'only'], ['for', 'only'], ['with', 'with'], ['except', 'except'], ['excluding', 'except'], ['without', 'except'], ['minus', 'except']];
+  const toks = String(text || '').split(/\s+/).filter(Boolean);
+  const keep = [], include = new Set(), exclude = new Set(), unknown = [];
+  let found = false, allFlag = false, withSender = false;
+  for (let i = 0; i < toks.length;) {
+    const low1 = toks[i].toLowerCase(), low2 = (toks[i] + ' ' + (toks[i + 1] || '')).toLowerCase();
+    const kw = KW.find(([k]) => k.includes(' ') ? low2 === k : low1 === k);
+    if (!kw) { keep.push(toks[i]); i++; continue; }
+    let j = i + kw[0].split(' ').length; const got = []; let gotAll = false;
+    while (j < toks.length) {
+      const w = toks[j].toLowerCase().replace(/[.,!?;:]+$/, '');
+      if (SEP.has(w) || w === '') { j++; continue; }
+      if (ALL.has(w) || (w === 'all' && (toks[j + 1] || '').toLowerCase() === 'of')) { gotAll = true; j += (w === 'all' && (toks[j + 1] || '').toLowerCase() === 'of') ? 3 : 1; continue; }
+      const mem = tgFindMember(t, sender, toks[j]);
+      if (mem) { got.push(mem.id); j++; continue; }
+      if (w.startsWith('@')) { unknown.push(toks[j].replace(/[.,!?;:]+$/, '')); j++; continue; }
+      break;
+    }
+    while (j > i + 1 && SEP.has((toks[j - 1] || '').toLowerCase())) j--;
+    if (!got.length && !gotAll) { if (j > i + kw[0].split(' ').length && unknown.length) { i = j; found = true; continue; } keep.push(toks[i]); i++; continue; }
+    found = true;
+    if (kw[1] === 'except') got.forEach(id => exclude.add(id));
+    else { if (gotAll) allFlag = true; got.forEach(id => include.add(id)); if (kw[1] === 'with') withSender = true; }
+    i = j;
+  }
+  let ids = null;
+  if (found && (include.size || allFlag || exclude.size)) {
+    const base = allFlag || !include.size ? new Set(t.members.map(m => m.id)) : new Set(include);
+    if (withSender && !allFlag) base.add(sender.id);
+    exclude.forEach(id => base.delete(id));
+    ids = t.members.map(m => m.id).filter(id => base.has(id));
+  }
+  return { ids, unknown, rest: keep.join(' ') };
+}
 function tgParse(text, t, sender) {
   let s = ' ' + String(text || '').replace(/\s+/g, ' ').trim() + ' ';
   const def = defaultCur(t), allowed = tripCodes(t);
   const out = { amount: null, currency: def, explicitCur: false, paidBy: sender.id, splitIds: t.members.map(m => m.id), category: null, title: '', warn: '' };
   // #category
   s = s.replace(/#(\S+)/g, (_, tag) => { const c = S.settings.categories.find(c => c.id === tag.toLowerCase() || c.name.toLowerCase() === tag.toLowerCase()); if (c) { out.category = c.id; return ' '; } return ' ' + tag + ' '; });
-  const findMem = n => { n = n.toLowerCase().replace(/^@/, ''); if (n === 'me' || n === 'i') return sender; return t.members.find(m => m.name.toLowerCase() === n) || t.members.find(m => m.name.toLowerCase().startsWith(n)); };
   // paid by X
-  s = s.replace(/\bpaid by\s+(@?[\p{L}\d_]+)/iu, (all, n) => { const m = findMem(n); if (m) { out.paidBy = m.id; return ' '; } return all; });
-  // split / for / with
-  s = s.replace(/\b(split(?: with)?|for|with)\s+((?:@?[\p{L}\d_]+(?:\s*(?:,|&|and)\s*|\s+)?)+)\s*$/iu, (all, kw, names) => {
-    const k = kw.toLowerCase();
-    if (/^(all|everyone|everybody|all of us)\b/i.test(names.trim())) { out.splitIds = t.members.map(m => m.id); return ' '; }
-    const ms = names.split(/\s*(?:,|&|\band\b)\s*|\s+/).filter(Boolean).map(findMem);
-    if (!ms.length || ms.some(x => !x)) return all;
-    const ids = new Set(ms.map(m => m.id));
-    if (k === 'with' || k === 'split with') ids.add(sender.id);
-    out.splitIds = t.members.map(m => m.id).filter(id => ids.has(id));
-    return ' ';
-  });
+  s = s.replace(/\bpaid by\s+(@?[\p{L}\d_]+)/iu, (all, n) => { const m = tgFindMember(t, sender, n); if (m) { out.paidBy = m.id; return ' '; } return all; });
+  // who to split with: "for me", "with Alex", "between Alex & Ben", "except Ben", "@alex @ben" …
+  const sc = tgSplitClause(s, t, sender);
+  if (sc.ids) { if (sc.ids.length) out.splitIds = sc.ids; else out.warn = 'That split left nobody in it, so I split it with everyone.'; }
+  if (sc.unknown.length) out.warn = `I don’t know ${sc.unknown.join(', ')} yet — they need to send /join in this group first. ${sc.ids && sc.ids.length ? '' : 'Split with everyone for now; '}fix it with /split once they’ve joined.`;
+  out.unknown = sc.unknown;
+  s = ' ' + sc.rest + ' ';
   // amount (+currency) anywhere; first one wins
   const re = /(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|\brm|\brp|\b[a-z]{3}(?=\s*\d))?\s*(?<![\d.,])(\d[\d,]*(?:\.\d{1,2})?)(?![\d])\s*(k\b)?\s*(円|元|원|บาท|\b[a-z]{3}\b)?/i;
   const m = s.match(re);
@@ -1809,20 +1862,53 @@ function tgParse(text, t, sender) {
   if (!out.category) out.category = guessCategory(title) || (S.settings.categories.some(c => c.id === 'other') ? 'other' : S.settings.categories[0].id);
   return out;
 }
+async function tgSplitCmd(t, m, mem, arg, hi) {
+  // which expense: the one replied to (their message or my confirmation), else the sender's last one here
+  const rp = m.reply_to_message;
+  const ex = expensesOf(t.id).filter(e => e.kind !== 'payment');
+  let e = rp ? ex.find(x => x.via && x.via.chat === m.chat.id && (x.via.msg === rp.message_id || x.via.botMsg === rp.message_id)) : null;
+  if (rp && !e) { await tgSay(m.chat.id, `${hi}I can’t find the expense for that message. Reply to the expense message (or my ✓ reply to it) with /split …`, m.message_id); return 0; }
+  if (!e) e = ex.filter(x => x.via && x.via.by === m.from.id).sort((a, b) => b.createdAt - a.createdAt)[0];
+  if (!e) { await tgSay(m.chat.id, `${hi}Nothing to change yet. Reply to an expense message with e.g. /split with Alex`, m.message_id); return 0; }
+  const owner = t.members[0];
+  if (!(e.via && e.via.by === m.from.id) && e.paidBy !== mem.id && owner.tg !== m.from.id) {
+    const who = [...new Set([tgN(t, e.paidBy), e.via && e.via.name, tgN(t, owner.id)].filter(Boolean))];
+    await tgSay(m.chat.id, `Only ${who.slice(0, -1).join(', ')}${who.length > 1 ? ' or ' : ''}${who[who.length - 1]} can change how “${e.title}” is split.`, m.message_id); return 0;
+  }
+  const a = arg.trim();
+  const sc = tgSplitClause(/^(with|for|between|among|except|excluding|without|but not|split)\b/i.test(a) ? a : 'split ' + a, t, mem);
+  if (sc.unknown.length) { await tgSay(m.chat.id, `${hi}I don’t know ${sc.unknown.join(', ')} yet — they need to send /join here first.`, m.message_id); return 0; }
+  if (!sc.ids || !sc.ids.length) {
+    await tgSay(m.chat.id, `${hi}Who should “${e.title}” be split with? e.g.\n/split with Alex — you and Alex\n/split Alex Ben — just them\n/split except Ben\n/split everyone\n\nPeople on this trip: ${t.members.map(x => tgN(t, x.id)).join(', ')}`, m.message_id); return 0;
+  }
+  e.split = { mode: 'equal', ids: sc.ids };
+  await saveExpense(e);
+  const n = sc.ids.length, each = homeAmt(e, t) / n;
+  await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now ${n === t.members.length ? `split ${n} ways` : n === 1 ? `for ${tgN(t, sc.ids[0])} only` : `split between ${sc.ids.map(id => tgN(t, id)).join(', ')}`} — ${fmtX(each, t.home)} each.`, m.message_id);
+  return 1;
+}
 function tgHelp(t) {
   const dc = t ? defaultCur(t) : '';
   return `🧾 Trip Ledger${t ? ` — “${t.name}”` : ''}
 
 Add an expense you paid (split with everyone):
   ${ZERO_DEC.has(dc) ? '3200' : '25'} ramen  (in ${dc || 'the trip currency'} — or add a code, e.g. 15000 KRW)
+
+Who to split with (anywhere in the message; default is everyone):
   /add 45 taxi for me — only you
   /add 120 dinner with Alex — you and Alex
+  /add 90 snacks for Alex & Ben — just them
+  /add 300 tickets except Ben — everyone but Ben
+  @mentions work too: /add 80 lunch with @alex
   /add 60 SGD hotel paid by Ben  #hotel
+Change it later: reply to the expense (or my ✓) with
+  /split with Alex · /split Alex Ben · /split except Ben · /split everyone
 Receipt: send a photo with the caption /add (or send it to me privately) and I'll read it.
 
 /balance — who pays whom
 /summary — totals, everyone’s share and who pays whom
 /list — latest expenses
+/split … — change who an expense is split with
 /undo — remove your last expense
 /join — join this trip
 
@@ -1831,7 +1917,11 @@ Expenses are saved when the trip owner opens the app, so my replies may take a w
 async function tgHandle(u) {
   const m = u.message;
   if (!m || !m.chat || !m.from || m.from.is_bot) return 0;
-  const raw = (m.text || m.caption || '').trim();
+  // turn mentions of people without a username into "@tg<id>" so they can be matched
+  let rawText = m.text || m.caption || '';
+  const ents = (m.entities || m.caption_entities || []).filter(x => x.type === 'text_mention' && x.user).sort((a, b) => b.offset - a.offset);
+  for (const x of ents) rawText = rawText.slice(0, x.offset) + '@tg' + x.user.id + rawText.slice(x.offset + x.length);
+  const raw = rawText.trim();
   const cm = raw.match(/^\/([a-z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
   const cmd = cm ? cm[1].toLowerCase() : null, arg = cm ? (cm[2] || '').trim() : raw;
   const priv = m.chat.type === 'private';
@@ -1851,11 +1941,12 @@ async function tgHandle(u) {
   }
   const relevant = cmd || priv || tgStartsWithAmount(raw) || (m.photo && /^(r|receipt)\b/i.test(raw));
   if (!relevant) return 0;
-  if (cmd && !['add', 'join', 'start', 'help', 'balance', 'summary', 'list', 'undo'].includes(cmd)) return 0;
+  if (cmd && !['add', 'join', 'start', 'help', 'balance', 'summary', 'list', 'undo', 'split'].includes(cmd)) return 0;
   const { m: mem, isNew } = await tgMember(t, m.from);
   const hi = isNew ? `👋 Added ${mem.name} to the trip. ` : '';
   if (cmd === 'join' || cmd === 'start') { await tgSay(m.chat.id, (hi || `You’re already on the trip, ${mem.tgName || mem.name}. `) + 'Send /help to see what I can do.', m.message_id); if (cmd === 'start' && priv) await tgSay(m.chat.id, tgHelp(t)); return 1; }
   if (cmd === 'help') { await tgSay(m.chat.id, tgHelp(t), m.message_id); return 1; }
+  if (cmd === 'split') return tgSplitCmd(t, m, mem, arg, hi);
   if (cmd === 'balance') {
     await tgSay(m.chat.id, buildSummaryText(t, { ...(S.settings.sumOpts || {}), cats: false, people: false, settle: true }, id => tgN(t, id)), m.message_id);
     return 1;
@@ -1915,8 +2006,9 @@ async function tgHandle(u) {
   const splitTxt = n === t.members.length ? (n > 1 ? `split ${n} ways` : '') : n === 1 ? `for ${tgN(t, e.split.ids[0])}` : `split between ${e.split.ids.map(id => tgN(t, id)).join(', ')}`;
   const msg = e.review
     ? `${hi}📎 Saved “${e.title}”${readNote} but I couldn’t find the amount. Reply with /undo and resend it with the amount, e.g. “/add 3200 ${e.title.toLowerCase()}”, or it’ll be fixed in the app.`
-    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n/undo to remove`;
-  await tgSay(m.chat.id, msg, m.message_id);
+    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
+  const sent = await tgSay(m.chat.id, msg, m.message_id);
+  if (sent && sent.message_id) { e.via.botMsg = sent.message_id; await saveExpense(e); }
   return 1;
 }
 async function syncTelegram({ manual = false } = {}) {

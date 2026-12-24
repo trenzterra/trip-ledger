@@ -298,9 +298,11 @@ const expensesOf = id => S.expenses.filter(e => e.tripId === id);
 const memName = (trip, id) => (trip.members.find(m => m.id === id) || { name: '?' }).name;
 
 async function saveSettings() { await db.put('kv', S.settings, 'settings'); }
-async function saveTrip(t) { await db.put('trips', t); const i = S.trips.findIndex(x => x.id === t.id); if (i < 0) S.trips.push(t); else S.trips[i] = t; }
-async function saveExpense(e) { await db.put('expenses', e); const i = S.expenses.findIndex(x => x.id === e.id); if (i < 0) S.expenses.push(e); else S.expenses[i] = e; }
+let dataVer = 0;
+async function saveTrip(t) { dataVer++; await db.put('trips', t); const i = S.trips.findIndex(x => x.id === t.id); if (i < 0) S.trips.push(t); else S.trips[i] = t; }
+async function saveExpense(e) { dataVer++; await db.put('expenses', e); const i = S.expenses.findIndex(x => x.id === e.id); if (i < 0) S.expenses.push(e); else S.expenses[i] = e; }
 async function deleteExpense(e) {
+  dataVer++;
   for (const r of e.receipts || []) await db.del('receipts', r.id);
   await db.del('expenses', e.id); S.expenses = S.expenses.filter(x => x.id !== e.id);
 }
@@ -323,16 +325,61 @@ const tripCodes = t => [...tripCurs(t).map(c => c.code), t.home];
 const defaultCur = t => tripCodes(t).includes(t.lastCur) ? t.lastCur : (tripCurs(t)[0] ? tripCurs(t)[0].code : t.home);
 function dayRate(t, date, code) { const c = curInfo(t, code); const d = c && c.dayRates && +c.dayRates[date]; return d > 0 ? d : 0; }
 function baseRate(t, code, date) { const c = curInfo(t, code); return dayRate(t, date, code) || (c && +c.rate) || 0; }
+// Cash spending uses the rates you got at money changers, oldest cash first (FIFO).
+// Returns expenseId -> { rate, used: [{ date, qty, rate }], short } plus totals; cached until data changes.
+const fifoCache = new Map();
+const byWhen = (a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || 0) - (b.createdAt || 0);
+function cashFifo(t, code, draft) {
+  const key = t.id + '|' + code;
+  if (!draft) { const c = fifoCache.get(key); if (c && c.ver === dataVer) return c.map; }
+  const all = expensesOf(t.id);
+  const lots = all.filter(e => e.kind === 'exchange' && e.currency === code && +e.amount > 0 && +e.homeCost > 0).sort(byWhen)
+    .map(e => ({ id: e.id, date: e.date, rate: e.homeCost / e.amount, left: +e.amount, amount: +e.amount }));
+  let spends = all.filter(e => isSpend(e) && e.method === 'cash' && e.currency === code && +e.amount > 0);
+  if (draft) { spends = spends.filter(e => e.id !== draft.id); if (draft.method === 'cash' && draft.currency === code && +draft.amount > 0) spends.push(draft); }
+  spends.sort(byWhen);
+  const map = {}; let li = 0;
+  for (const e of spends) {
+    let need = +e.amount, cost = 0; const used = [];
+    while (need > 1e-9 && li < lots.length) {
+      const L = lots[li], q = Math.min(need, L.left);
+      cost += q * L.rate; L.left -= q; need -= q; used.push({ date: L.date, qty: q, rate: L.rate });
+      if (L.left <= 1e-9) li++;
+    }
+    const short = need > 1e-9 ? need : 0;
+    if (short) cost += short * (lots.length ? lots[lots.length - 1].rate : baseRate(t, code, e.date));
+    map[e.id] = { rate: cost / +e.amount, used, short };
+  }
+  map.__bought = lots.reduce((a, L) => a + L.amount, 0);
+  map.__left = lots.reduce((a, L) => a + L.left, 0);
+  map.__spent = spends.reduce((a, e) => a + +e.amount, 0);
+  if (!draft) fifoCache.set(key, { ver: dataVer, map });
+  return map;
+}
 function rateFor(e, t, date = e.date) {
   if (e.currency === t.home) return 1;
   if (+e.rate > 0) return +e.rate;
+  if (e.method === 'cash' && isSpend(e)) { const x = cashFifo(t, e.currency)[e.id]; if (x && x.used.length) return x.rate; }
   return baseRate(t, e.currency, date);
 }
 function rateSource(e, t, date = e.date) {
   if (e.currency === t.home) return '';
   if (+e.rate > 0) return 'this expense';
-  if (dayRate(t, date, e.currency)) return 'rate for ' + fmtDay(date);
+  if (e.method === 'cash' && isSpend(e)) { const x = cashFifo(t, e.currency)[e.id]; if (x && x.used.length) return 'cash · FIFO from exchanges'; return 'cash · no exchange recorded, trip rate'; }
+  if (dayRate(t, date, e.currency)) return (e.method === 'card' ? 'card · ' : '') + 'rate for ' + fmtDay(date);
   return 'trip rate';
+}
+// Card spending: fetch and remember the day's reference rate when the trip doesn't have one for that date yet.
+const dayFetch = {};
+async function ensureDayRate(t, code, date) {
+  if (!code || code === t.home || !date || date > today() || dayRate(t, date, code)) return dayRate(t, date, code);
+  const k = code + '|' + date;
+  if (dayFetch[k] === undefined) dayFetch[k] = fetchRate(code, t.home, date).then(r => r.rate).catch(() => 0);
+  return dayFetch[k];
+}
+async function storeDayRate(t, code, date, rate) {
+  const c = curInfo(t, code); if (!c || !(rate > 0) || dayRate(t, date, code)) return;
+  c.dayRates = c.dayRates || {}; c.dayRates[date] = rate; await saveTrip(t);
 }
 function homeAmt(e, t) {
   if (e.kind === 'exchange') return round2(+e.homeCost || 0);
@@ -495,6 +542,15 @@ function ask(title, msg, ok = 'OK', danger = false) {
     el.querySelector('[data-a=yes]').onclick = () => { result = true; closeSheet(); };
   });
 }
+function choose(title, msg, options) { // options: [{ label, value, danger? }] -> value or null
+  return new Promise(res => {
+    let result = null;
+    const el = openSheet(`<div class="dialog"><h2 style="justify-content:center">${esc(title)}</h2><p>${esc(msg)}</p>
+      <div style="display:flex;flex-direction:column;gap:8px">${options.map((o, i) => `<button class="btn ${o.ghost ? 'ghost' : ''}" data-o="${i}" style="${o.danger ? 'background:var(--danger);color:#fff' : ''}">${esc(o.label)}</button>`).join('')}
+      <button class="btn ghost" data-o="-1">Cancel</button></div></div>`, { onClose: () => res(result) });
+    $$('[data-o]', el).forEach(b => b.onclick = () => { const i = +b.dataset.o; result = i >= 0 ? options[i].value : null; closeSheet(); });
+  });
+}
 function menu(items) {
   const el = openSheet(`<div class="menu">${items.map((it, i) => `<button data-i="${i}" class="${it.danger ? 'danger' : ''}"><span>${it.icon}</span>${esc(it.label)}</button>`).join('')}</div>`);
   $$('button', el).forEach(b => b.onclick = async () => { const it = items[+b.dataset.i]; await closeSheetAndWait(); it.run(); });
@@ -617,11 +673,12 @@ function renderHome() {
       ${trips.length ? `
         ${upcoming.length ? `<div class="sec">Current & upcoming</div>${upcoming.map(card).join('')}` : ''}
         ${past.length ? `<div class="sec">Past trips</div>${past.map(card).join('')}` : ''}
-        <p class="swipehint">Swipe a trip left to show Delete</p>
-      ` : `<div class="empty"><div class="big">🧳</div><b>No trips yet</b><p>Create a trip, then log food, transport, hotels and more — with receipts.</p></div>`}
+        <p class="swipehint">Swipe a trip left to show Delete · <a href="#" id="imTrip" style="color:var(--accent);text-decoration:none;font-weight:600">Import a trip</a></p>
+      ` : `<div class="empty"><div class="big">🧳</div><b>No trips yet</b><p>Create a trip, then log food, transport, hotels and more — with receipts.</p><p><a href="#" id="imTrip" style="color:var(--accent);text-decoration:none;font-weight:600">📥 Import a trip from a backup file</a></p></div>`}
     </div>
     <button class="fab" id="newTrip"><span style="font-size:20px;line-height:1">＋</span> New trip</button>`;
   $('#gear').onclick = () => go('#/settings');
+  $('#imTrip').onclick = ev => { ev.preventDefault(); importTrips(); };
   $('#newTrip').onclick = () => tripSheet();
   $$('.trip').forEach(b => {
     b.onclick = () => { S.tab = 'list'; S.cat = null; S.q = ''; go('#/trip/' + b.dataset.id); if (tripOf(b.dataset.id).tgChat && Date.now() - tgLast > 15000) syncTelegram(); };
@@ -681,6 +738,7 @@ function renderTrip(t) {
     ...(multi && tripCurs(t).length ? [{ icon: '💱', label: 'Record a cash exchange', run: () => exchangeSheet(t) }] : []),
     { icon: '📤', label: 'Share summary', run: () => summarySheet(t) },
     { icon: '📄', label: 'Export CSV', run: () => exportCSV(t) },
+    { icon: '💾', label: 'Export trip (backup file)', run: () => exportTrip(t) },
     { icon: '🗑️', label: 'Delete trip', danger: true, run: async () => {
       if (await ask('Delete trip?', `"${t.name}" and all its expenses and receipts will be permanently deleted.`, 'Delete', true)) {
         await deleteTrip(t); toast('Trip deleted'); goBack();
@@ -713,6 +771,7 @@ function exRow(e, t) {
   if (multi) sub.push(esc(memName(t, e.paidBy)) + ' paid');
   if ((e.receipts || []).length) sub.push('📎' + e.receipts.length);
   if ((e.items || []).length) sub.push('🧾' + e.items.length);
+  if (foreign && e.method) { const x = e.method === 'cash' ? cashFifo(t, e.currency)[e.id] : null; sub.push(e.method === 'cash' ? (x && x.short ? '💵⚠️' : '💵') : '💳'); }
   if (e.via) sub.push('📨');
   if (e.review) sub.unshift('<span class="review">⚠️ Needs amount</span>');
   return swipeWrap(`<button class="ex sw-fg ${S.sel && S.sel.has(e.id) ? 'sel' : ''}" data-id="${e.id}"><div class="ck">✓</div><div class="ic" style="background:${c.color}22">${c.icon}</div>
@@ -800,7 +859,7 @@ function cashPositions(t) {
 }
 function cashSection(t) {
   const by = cashPositions(t), curs = Object.keys(by); if (!curs.length) return '';
-  return `<div class="sec">Cash from exchanges</div>` + curs.map(c => `<div class="card" style="margin-bottom:8px">${t.members.map(m => {
+  return `<div class="sec">Cash from exchanges</div>` + curs.map(c => { const fi = cashFifo(t, c); return `<div class="card" style="padding:10px 14px;margin-bottom:6px;font-size:13.5px"><b>${fmt(fi.__bought, c)}</b> exchanged · <b>${fmt(fi.__spent, c)}</b> spent in cash · <b class="${fi.__spent > fi.__bought + 0.5 ? 'neg' : ''}">${fi.__spent > fi.__bought ? fmt(fi.__spent - fi.__bought, c) + ' over' : '≈ ' + fmt(fi.__left, c) + ' left'}</b></div>`; }).join('') + curs.map(c => `<div class="card" style="margin-bottom:8px">${t.members.map(m => {
     const p = by[c][m.id], d = p.got - p.paidFor, z = Math.abs(d) < (ZERO_DEC.has(c) ? 1 : 0.01);
     return `<div class="kv" style="align-items:center"><span><b style="color:var(--ink)">${esc(m.name)}</b><br><small>took ${fmt(p.got, c)} · paid for ${fmt(p.paidFor, c)}</small></span><b class="${z ? 'muted' : d > 0 ? 'neg' : 'pos'}" style="text-align:right">${z ? 'even' : (d > 0 ? '+' : '−') + fmt(Math.abs(d), c)}<small class="muted" style="display:block;font-weight:400">${z ? '' : d > 0 ? 'more cash than paid for' : 'less cash than paid for'}</small></b></div>`;
   }).join('')}</div>`).join('') + `<p class="hint">Already included in the balances and settle-up above.</p>`;
@@ -1280,7 +1339,10 @@ function parseReceipt(res, t, code = defaultCur(t)) {
     if (amount && v > amount) return;
     itemList.push({ name: name.slice(0, 50), amount: v });
   });
-  return { amount, how, currency, date: findDate(text, t), title: findMerchant(rows), category: guessCategory(text), itemList: itemList.slice(0, 40), text };
+  const low = text.toLowerCase();
+  const method = /visa|master\s?card|amex|american express|jcb|unionpay|銀聯|credit|debit|クレジット|カード|신용|카드|card\s*(no|number|type)|\*{3,}\s?\d{4}|x{3,}\d{4}|contactless|paywave|apple pay|google pay|samsung pay/.test(low) ? 'card'
+    : /現\s*金|お預り|お預かり|お釣り|\bcash\b|tendered|change due|현금|เงินสด|tunai|tiền mặt/.test(low) ? 'cash' : null;
+  return { method, amount, how, currency, date: findDate(text, t), title: findMerchant(rows), category: guessCategory(text), itemList: itemList.slice(0, 40), text };
 }
 /* ---------- receipt reading with Google Gemini (optional, free API key) ---------- */
 const GEMINI_MODELS = [['gemini-flash-latest', 'Gemini Flash (latest) — most accurate'], ['gemini-flash-lite-latest', 'Gemini Flash-Lite (latest) — fastest, higher free limits']];
@@ -1314,6 +1376,7 @@ async function geminiReceipt(file, t, status = () => {}, signal, code = defaultC
     currency: { type: 'STRING', description: 'ISO 4217 code of the total, e.g. JPY.' },
     date: { type: 'STRING', description: 'Purchase date as YYYY-MM-DD, or empty string if not shown.' },
     category: { type: 'STRING', enum: cats, description: 'Best matching category.' },
+    payment_method: { type: 'STRING', enum: ['card', 'cash', 'unknown'], description: 'How it was paid, if the receipt shows it (card brand / last 4 digits = card; cash tendered / change = cash).' },
     charged_home: { type: 'NUMBER', description: `Only if the slip shows the amount charged in ${t.home} (e.g. a card slip with currency conversion): that ${t.home} amount. Otherwise 0.` },
     items: { type: 'ARRAY', description: 'Every line item with its price as printed (after any per-item discount), names in short English. Do not include tax, service charge, totals or payments as items.', items: { type: 'OBJECT', properties: { name: { type: 'STRING' }, amount: { type: 'NUMBER' } }, required: ['name'] } },
   }, required: ['merchant', 'total', 'currency', 'date', 'category'] };
@@ -1347,6 +1410,7 @@ async function geminiReceipt(file, t, status = () => {}, signal, code = defaultC
     amount, how: 'gemini', currency: cur, date: /^\d{4}-\d{2}-\d{2}$/.test(d.date || '') ? d.date : null,
     title: (d.merchant || '').trim().slice(0, 60) || null, category: cats.includes(d.category) ? d.category : null,
     chargedHome: +d.charged_home > 0 ? round2(+d.charged_home) : null,
+    method: d.payment_method === 'card' || d.payment_method === 'cash' ? d.payment_method : null,
     itemList: items.map(i => ({ name: String(i.name).slice(0, 50), amount: +i.amount > 0 ? (ZERO_DEC.has(cur) ? Math.round(+i.amount) : round2(+i.amount)) : 0 })),
     text: [d.merchant, d.date, ...items.map(i => `${i.name}  ${i.amount ?? ''}`), `TOTAL ${d.total} ${cur}`, +d.charged_home > 0 ? `Charged ${d.charged_home} ${t.home}` : ''].filter(Boolean).join('\n'),
     meta,
@@ -1377,6 +1441,7 @@ function expenseSheet(t, exp) {
     paidBy: me, split: { mode: 'equal', ids: t.members.map(m => m.id) }, notes: '', receipts: [], createdAt: Date.now(),
   };
   if (!f.split) f.split = { mode: 'equal', ids: [me] };
+  if (!f.method) f.method = isNew ? (t.lastMethod || 'card') : 'card';
   f.items = (f.items || []).map(i => ({ id: i.id || uid(), name: i.name || '', amount: i.amount === '' || i.amount == null ? '' : i.amount, ids: [...(i.ids || [])] }));
   const added = []; const removed = []; const urls = [];
   const foreignTrip = tripCurs(t).length > 0;
@@ -1388,7 +1453,7 @@ function expenseSheet(t, exp) {
     <div id="scanMsg"></div>
     <div class="field"><div class="amtbox"><input id="ea" inputmode="decimal" placeholder="0.00" value="${f.amount === '' || f.review ? '' : f.amount}">
       ${foreignTrip ? `<div class="seg" id="cur">${codes.map(c => `<button data-c="${c}">${c}</button>`).join('')}</div>` : `<b class="muted">${t.home}</b>`}</div>
-      <div id="conv"><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
+      <div id="conv"><div id="pmRow" style="display:flex;align-items:center;gap:8px;margin:8px 2px 0"><span class="flabel" style="margin:0">Paid with</span><span class="seg" id="pm"><button data-m="card">💳 Card</button><button data-m="cash">💵 Cash</button></span></div><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
     <div class="field"><input class="inp" id="et" placeholder="What was it? (e.g. Ichiran ramen)" value="${esc(f.title)}"></div>
     <div class="field"><label>Category</label><div class="cats">${S.settings.categories.map(c => `<button class="cat ${f.category === c.id ? 'on' : ''}" data-cat="${c.id}"><i>${c.icon}</i>${esc(c.name)}</button>`).join('')}</div></div>
     <div class="field"><label>Date</label><input type="date" class="inp" id="ed" value="${f.date}"></div>
@@ -1406,18 +1471,47 @@ function expenseSheet(t, exp) {
   if (f.rate === undefined) f.rate = '';
   let advOpen = f.rate !== '' || f.homeAmount !== '';
   const curDate = () => $('#ed', el).value || f.date;
-  const effRate = () => +f.rate > 0 ? +f.rate : baseRate(t, f.currency, curDate());
-  const baseSrc = () => dayRate(t, curDate(), f.currency) ? `${f.currency} rate for ${fmtDay(curDate())}` : `trip rate for ${f.currency}`;
+  // card: the day's rate (fetched if the trip has none for that date); cash: FIFO from your cash exchanges
+  let fetched = null, fetching = false;
+  const draft = () => ({ id: f.id, method: f.method, currency: f.currency, amount: num(amtEl.value) || 0, date: curDate(), createdAt: f.createdAt });
+  const fifoNow = () => f.method === 'cash' ? (cashFifo(t, f.currency, draft())[f.id] || null) : null;
+  const autoRate = () => {
+    if (f.method === 'cash') { const x = fifoNow(); if (x && x.used.length) return x.rate; }
+    return dayRate(t, curDate(), f.currency) || (f.method === 'card' && fetched && fetched.key === f.currency + '|' + curDate() ? fetched.rate : 0) || baseRate(t, f.currency, curDate());
+  };
+  const effRate = () => +f.rate > 0 ? +f.rate : autoRate();
+  const baseSrc = () => {
+    if (f.method === 'cash') {
+      const x = fifoNow();
+      if (!x || !x.used.length) return `trip rate — no ${f.currency} cash exchange recorded yet`;
+      const parts = x.used.map(u => `${fmt(u.qty, f.currency)} @ ${+u.rate.toPrecision(4)} (${fmtDay(u.date)})`).join(' + ');
+      return `cash, oldest first: ${parts}${x.short ? ` + ${fmt(x.short, f.currency)} more than the cash you exchanged` : ''}`;
+    }
+    if (dayRate(t, curDate(), f.currency)) return `card · ${f.currency} rate for ${fmtDay(curDate())}`;
+    if (fetched && fetched.key === f.currency + '|' + curDate()) return `card · day rate for ${fmtDay(curDate())}`;
+    if (fetching) return 'card · getting the day rate…';
+    return `trip rate for ${f.currency}`;
+  };
+  const wantDay = () => {
+    if (f.method !== 'card' || !foreignTrip || f.currency === t.home || +f.rate > 0) return;
+    const d = curDate(), c = f.currency, key = c + '|' + d;
+    if (dayRate(t, d, c) || (fetched && fetched.key === key) || d > today()) return;
+    fetching = true; drawConvLine();
+    ensureDayRate(t, c, d).then(r => { fetching = false; if (r > 0 && curDate() === d && f.currency === c) fetched = { key, rate: r }; drawConvLine(); });
+  };
   const drawConvLine = () => {
     const line = $('#convLine', el);
-    if (!foreignTrip || f.currency === t.home) { line.innerHTML = ''; $('#adv', el).innerHTML = ''; return; }
+    if (!foreignTrip || f.currency === t.home) { line.innerHTML = ''; $('#adv', el).innerHTML = ''; $('#pmRow', el).style.display = 'none'; return; }
+    $('#pmRow', el).style.display = '';
+    $$('#pm button', el).forEach(b => b.classList.toggle('on', b.dataset.m === f.method));
     const a = num(amtEl.value), r = effRate();
     const charged = f.homeAmount !== '' && +f.homeAmount > 0;
+    const x = !charged && !(+f.rate > 0) ? fifoNow() : null;
     line.innerHTML = charged ? `Charged ${fmt(+f.homeAmount, t.home)}${isFinite(a) && a > 0 ? ` (≈ ${+(f.homeAmount / a).toPrecision(4)} per ${f.currency})` : ''}`
-      : `≈ ${fmt(isFinite(a) ? a * r : 0, t.home)} at ${r} (${+f.rate > 0 ? 'this expense' : baseSrc()})`;
+      : `≈ ${fmt(isFinite(a) ? a * r : 0, t.home)} at ${+(+r).toPrecision(5)} (${+f.rate > 0 ? 'set on this expense' : esc(baseSrc())})${x && x.short ? ' <span class="neg">⚠️</span>' : ''}`;
     if (!advOpen) { line.innerHTML += ` · <a href="#" id="advBtn">Adjust rate</a>`; $('#advBtn', line).onclick = ev => { ev.preventDefault(); advOpen = true; drawAdv(); drawConvLine(); }; }
     const eh = $('#eh', el); if (eh) eh.placeholder = isFinite(a) && a > 0 ? (a * effRate()).toFixed(2) : '';
-    const er = $('#er', el); if (er) er.placeholder = String(baseRate(t, f.currency, curDate()));
+    const er = $('#er', el); if (er) er.placeholder = String(+autoRate().toPrecision(6));
   };
   const drawAdv = () => {
     const box = $('#adv', el);
@@ -1429,6 +1523,7 @@ function expenseSheet(t, exp) {
       <label class="flabel" style="margin-top:12px">Or: actually charged (${t.home})</label>
       <input class="inp" id="eh" inputmode="decimal" value="${f.homeAmount === '' ? '' : f.homeAmount}">
       <p class="hint">From your card statement. Overrides any rate.</p></div>`;
+    const hint = $('#adv .hint', el); if (hint) hint.textContent = f.method === 'cash' ? 'Leave blank to use your cash exchange rates (oldest cash first).' : 'Leave blank to use the day rate.';
     $('#er', el).oninput = () => { const v = $('#er', el).value.trim(); f.rate = v === '' ? '' : num(v); drawConvLine(); };
     $('#eh', el).oninput = () => { const v = $('#eh', el).value.trim(); f.homeAmount = v === '' ? '' : num(v); drawConvLine(); };
     $('#erFetch', el).onclick = async () => {
@@ -1441,10 +1536,11 @@ function expenseSheet(t, exp) {
   };
   const cur = $('#cur', el);
   const drawCur = () => cur && $$('button', cur).forEach(b => b.classList.toggle('on', b.dataset.c === f.currency));
-  if (cur) $$('button', cur).forEach(b => b.onclick = () => { if (f.currency !== b.dataset.c) f.rate = ''; f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); });
-  drawCur(); drawAdv(); drawConvLine();
+  if (cur) $$('button', cur).forEach(b => b.onclick = () => { if (f.currency !== b.dataset.c) f.rate = ''; f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); wantDay(); });
+  $$('#pm button', el).forEach(b => b.onclick = () => { f.method = b.dataset.m; drawAdv(); drawConvLine(); wantDay(); });
+  drawCur(); drawAdv(); drawConvLine(); wantDay();
   amtEl.oninput = () => { drawConvLine(); drawSplit(true); if (typeof drawItemSum === 'function') drawItemSum(); };
-  $('#ed', el).addEventListener('change', drawConvLine);
+  $('#ed', el).addEventListener('change', () => { drawConvLine(); wantDay(); });
 
   $$('[data-cat]', el).forEach(b => b.onclick = () => { f.category = b.dataset.cat; $$('[data-cat]', el).forEach(x => x.classList.toggle('on', x === b)); });
 
@@ -1604,6 +1700,7 @@ function expenseSheet(t, exp) {
     if (r.title && (!$('#et', el).value.trim() || lastScan.filledTitle === $('#et', el).value)) { $('#et', el).value = r.title; lastScan.filledTitle = r.title; got.push('name'); }
     if (r.date) { $('#ed', el).value = r.date; got.push('date'); }
     if (r.category) { f.category = r.category; $$('[data-cat]', el).forEach(x => x.classList.toggle('on', x.dataset.cat === r.category)); got.push('category'); }
+    if (r.method && foreignTrip && f.currency !== t.home && r.method !== f.method) { f.method = r.method; got.push(r.method === 'cash' ? 'paid in cash' : 'paid by card'); }
     if (r.chargedHome && f.currency !== t.home && foreignTrip) { f.homeAmount = r.chargedHome; advOpen = true; got.push(`charged ${t.home}`); }
     if (r.itemList && r.itemList.length && (!f.items.some(i => i.name || i.amount) || lastScan.filledItems)) {
       f.items = r.itemList.map(i => ({ id: uid(), name: i.name, amount: i.amount, ids: [] })); lastScan.filledItems = true;
@@ -1661,7 +1758,7 @@ function expenseSheet(t, exp) {
     f.title = $('#et', el).value.trim();
     f.date = $('#ed', el).value || today();
     f.notes = $('#en', el).value.trim();
-    if (f.currency === t.home) { f.homeAmount = ''; f.rate = ''; }
+    if (f.currency === t.home) { f.homeAmount = ''; f.rate = ''; delete f.method; }
     if (f.homeAmount !== '' && !(f.homeAmount > 0)) return toast('Charged amount should be a number');
     if (f.rate !== '' && !(f.rate > 0)) return toast('Rate should be a number');
     if (multi) {
@@ -1678,6 +1775,9 @@ function expenseSheet(t, exp) {
     f.receipts = [...f.receipts.filter(r => !removed.includes(r.id)), ...added.map(r => ({ id: r.id, type: r.type, name: r.name }))];
     await saveExpense(f);
     if (isNew && f.currency !== t.home && t.lastCur !== f.currency) { t.lastCur = f.currency; await saveTrip(t); }
+    if (f.method && t.lastMethod !== f.method && isNew) { t.lastMethod = f.method; await saveTrip(t); }
+    if (f.method === 'card' && fetched && fetched.key === f.currency + '|' + f.date) await storeDayRate(t, f.currency, f.date, fetched.rate);
+    else if (f.method === 'card' && f.currency !== t.home && !(+f.rate > 0)) ensureDayRate(t, f.currency, f.date).then(r => r > 0 && storeDayRate(t, f.currency, f.date, r).then(rerender));
     await closeSheetAndWait(); rerender(); toast(isNew ? 'Expense added' : 'Saved');
   };
   if (isNew) setTimeout(() => amtEl.focus(), 300);
@@ -1824,22 +1924,70 @@ const safeName = s => s.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') ||
 function exportCSV(t) {
   const q = v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   const multi = t.members.length > 1;
-  const head = ['Date', 'Type', 'Description', 'Category', 'Amount', 'Currency', 'Rate', `Amount (${t.home})`, ...(multi ? ['Paid by', 'Split / To', ...t.members.map(m => `Share: ${m.name}`)] : []), 'Receipts', 'Items', 'Notes'];
+  const head = ['Date', 'Type', 'Description', 'Category', 'Amount', 'Currency', 'Rate', `Amount (${t.home})`, 'Paid with', ...(multi ? ['Paid by', 'Split / To', ...t.members.map(m => `Share: ${m.name}`)] : []), 'Receipts', 'Items', 'Notes'];
   const rows = expensesOf(t.id).sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt).map(e => {
     if (e.kind === 'exchange') {
       const net = exchangeNet(e, t);
-      return [e.date, 'Cash exchange', e.title || 'Cash exchange', '', e.amount, e.currency, +exchangeRate(e).toPrecision(6), round2(+e.homeCost),
+      return [e.date, 'Cash exchange', e.title || 'Cash exchange', '', e.amount, e.currency, +exchangeRate(e).toPrecision(6), round2(+e.homeCost), '',
         ...(multi ? [Object.entries(e.paid || {}).filter(([, v]) => +v).map(([id, v]) => `${memName(t, id)} ${v}`).join(' / '), Object.entries(e.got || {}).filter(([, v]) => +v).map(([id, v]) => `${memName(t, id)} ${v}`).join(' / '), ...t.members.map(m => net[m.id] ? round2(-net[m.id]) : '')] : []),
         '', '', e.notes];
     }
     const sh = shares(e, t), pay = e.kind === 'payment';
     return [e.date, pay ? 'Payment' : 'Expense', pay ? `${memName(t, e.paidBy)} paid ${memName(t, e.to)}` : (e.title || catOf(e.category).name), pay ? '' : catOf(e.category).name,
-      e.amount, e.currency, e.currency === t.home ? 1 : (e.homeAmount !== '' && +e.homeAmount > 0 ? +(e.homeAmount / e.amount).toPrecision(6) : rateFor(e, t)), round2(homeAmt(e, t)),
+      e.amount, e.currency, e.currency === t.home ? 1 : (e.homeAmount !== '' && +e.homeAmount > 0 ? +(e.homeAmount / e.amount).toPrecision(6) : +rateFor(e, t).toPrecision(6)), round2(homeAmt(e, t)), e.currency === t.home ? '' : (e.homeAmount !== '' && +e.homeAmount > 0 ? 'card (charged amount)' : e.method || ''),
       ...(multi ? [memName(t, e.paidBy), pay ? memName(t, e.to) : Object.keys(sh).map(id => memName(t, id)).join(' / '), ...t.members.map(m => sh[m.id] ? round2(sh[m.id]) : '')] : []),
       (e.receipts || []).length, (e.items || []).map(i => `${i.name} ${i.amount}${(i.ids || []).length ? ' [' + i.ids.map(id => memName(t, id)).join('/') + ']' : ''}`).join('; '), e.notes];
   });
   const csv = '﻿' + [head, ...rows].map(r => r.map(q).join(',')).join('\r\n');
   shareBlob(new Blob([csv], { type: 'text/csv' }), safeName(t.name) + '.csv');
+}
+async function exportTrip(t) {
+  toast('Preparing trip backup…');
+  const expenses = expensesOf(t.id), receipts = [];
+  for (const e of expenses) for (const r of e.receipts || []) { const x = await db.get('receipts', r.id); if (x && x.blob) receipts.push({ id: x.id, expenseId: x.expenseId || e.id, type: x.blob.type, data: await blobToB64(x.blob) }); }
+  const json = JSON.stringify({ app: 'trip-ledger', type: 'trip', version: 1, exportedAt: new Date().toISOString(), trip: t, expenses, receipts });
+  await shareBlob(new Blob([json], { type: 'application/json' }), `${safeName(t.name)}-trip-backup-${today()}.json`);
+}
+async function importTrips() {
+  const files = await new Promise(res => { const i = document.createElement('input'); i.type = 'file'; i.accept = 'application/json,.json'; i.onchange = () => res([...i.files]); i.click(); });
+  if (!files.length) return;
+  let data;
+  try { data = JSON.parse(await files[0].text()); if (data.app !== 'trip-ledger') throw 0; } catch { return toast('That isn’t a Trip Ledger backup file'); }
+  let packs;
+  if (data.type === 'trip' && data.trip) packs = [{ trip: data.trip, expenses: data.expenses || [], receipts: data.receipts || [] }];
+  else if (Array.isArray(data.trips)) {
+    packs = data.trips.map(t => { const ex = (data.expenses || []).filter(e => e.tripId === t.id), ids = new Set(ex.map(e => e.id)); return { trip: t, expenses: ex, receipts: (data.receipts || []).filter(r => ids.has(r.expenseId)) }; });
+    if (!packs.length) return toast('No trips in that file');
+    if (packs.length > 1 && !await ask('Import trips?', `This full backup has ${packs.length} trips. They’ll be added to this phone; your other trips stay as they are.`, 'Import')) return;
+  } else return toast('That isn’t a Trip Ledger backup file');
+  let done = 0, lastId = null;
+  for (const pk of packs) {
+    const t = JSON.parse(JSON.stringify(pk.trip)); migrateTrip(t);
+    const n = pk.expenses.length;
+    let mode = 'new';
+    if (tripOf(t.id)) {
+      mode = await choose(`“${tripOf(t.id).name}” is already here`, `Replace it with the backup (${n} expense${n === 1 ? '' : 's'}), or keep both?`, [{ label: 'Replace with backup', value: 'replace', danger: true }, { label: 'Keep both', value: 'copy', ghost: true }]);
+      if (!mode) continue;
+    }
+    const rmap = {}, emap = {};
+    if (mode === 'replace') await deleteTrip(tripOf(t.id));
+    if (mode === 'copy') {
+      t.id = uid(); t.name = t.name + ' (imported)'; delete t.tgChat; delete t.tgTitle; delete t.tgCode;
+      pk.expenses.forEach(e => emap[e.id] = uid()); pk.receipts.forEach(r => rmap[r.id] = uid());
+    }
+    for (const r of pk.receipts) await db.put('receipts', { id: rmap[r.id] || r.id, expenseId: emap[r.expenseId] || r.expenseId, blob: b64ToBlob(r.data, r.type) });
+    await saveTrip(t);
+    for (const e0 of pk.expenses) {
+      const e = JSON.parse(JSON.stringify(e0));
+      e.id = emap[e.id] || e.id; e.tripId = t.id;
+      e.receipts = (e.receipts || []).map(r => ({ ...r, id: rmap[r.id] || r.id }));
+      await saveExpense(e);
+    }
+    done++; lastId = t.id;
+  }
+  if (!done) return;
+  toast(`Imported ${done} trip${done === 1 ? '' : 's'}`);
+  if (done === 1) { S.tab = 'list'; go('#/trip/' + lastId); } else rerender();
 }
 async function backup() {
   toast('Preparing backup…');
@@ -1855,6 +2003,7 @@ async function restore() {
   let data;
   try { data = JSON.parse(await files[0].text()); if (data.app !== 'trip-ledger') throw 0; } catch { return toast('That isn’t a Trip Ledger backup'); }
   if (!await ask('Restore backup?', `This replaces everything on this phone with ${data.trips.length} trip(s) from ${String(data.exportedAt).slice(0, 10)}.`, 'Replace', true)) return;
+  dataVer++;
   for (const s of ['trips', 'expenses', 'receipts']) await db.clear(s);
   for (const t of data.trips) await db.put('trips', t);
   for (const e of data.expenses) await db.put('expenses', e);
@@ -1995,6 +2144,9 @@ function tgParse(text, t, sender) {
   const out = { amount: null, currency: def, explicitCur: false, paidBy: sender.id, splitIds: t.members.map(m => m.id), category: null, title: '', warn: '' };
   // #category
   s = s.replace(/#(\S+)/g, (_, tag) => { const c = S.settings.categories.find(c => c.id === tag.toLowerCase() || c.name.toLowerCase() === tag.toLowerCase()); if (c) { out.category = c.id; return ' '; } return ' ' + tag + ' '; });
+  // paid with: "cash", "in cash", "by card", "paid by visa", "apple pay" …
+  s = s.replace(/(?:\bpaid\s+)?(?:\b(?:in|by|with|via|using|on)\s+)?\b(cash|card|credit\s+card|debit\s+card|visa|master\s?card|amex|apple\s+pay|google\s+pay|samsung\s+pay|paywave|youtrip|wise|revolut|trust\s+card)\b/i,
+    (all, w) => { out.method = /cash/i.test(w) ? 'cash' : 'card'; return ' '; });
   // who paid: "paid by Ben", "Ben paid"
   const pb = tgPaidBy(s, t, sender);
   if (pb.id) out.paidBy = pb.id;
@@ -2083,6 +2235,7 @@ Who to split with (anywhere in the message; default is everyone):
   /add 300 tickets except Ben — everyone but Ben
   @mentions work too: /add 80 lunch with @alex
   /add 60 SGD hotel paid by Ben  #hotel
+  Add “cash” or “card” to say how it was paid: 3200 ramen cash
   /add 120 dinner paid by Ben, split between Alex and Bella
 Change it later: reply to the expense (or my ✓) with
   /split with Alex · /split Alex Ben · /split except Ben · /split everyone
@@ -2158,6 +2311,7 @@ async function tgHandle(u) {
     id: uid(), tripId: t.id, kind: 'expense', title: p.title, amount: p.amount || 0, currency: p.currency, homeAmount: '', rate: '',
     category: p.category, date: isoDate(new Date(m.date * 1000)), paidBy: p.paidBy, split: { mode: 'equal', ids: p.splitIds },
     notes: '', receipts: [], createdAt: Date.now(), via: { chat: m.chat.id, msg: m.message_id, by: m.from.id, name: mem.tgName || mem.name },
+    method: p.method || t.lastMethod || 'card',
   };
   let readNote = '';
   if (m.photo && m.photo.length) {
@@ -2176,6 +2330,7 @@ async function tgHandle(u) {
           if (r.date) e.date = r.date;
           if (r.category && !/#/.test(arg)) e.category = r.category;
           if (r.chargedHome && e.currency !== t.home) e.homeAmount = r.chargedHome;
+          if (r.method && !p.method) e.method = r.method;
           if (r.itemList && r.itemList.length) e.items = r.itemList.map(i => ({ id: uid(), name: i.name, amount: i.amount, ids: [] }));
           readNote = useGem ? ' (read by Gemini)' : ' (read on-device)';
         } catch (err) { readNote = ''; }
@@ -2186,11 +2341,13 @@ async function tgHandle(u) {
   if (!e.title) e.title = catOf(e.category).name;
   await saveExpense(e);
   if ((p.explicitCur || e.currency !== p.currency) && e.currency !== t.home && t.lastCur !== e.currency) { t.lastCur = e.currency; await saveTrip(t); }
+  if (e.currency === t.home) { delete e.method; await saveExpense(e); }
+  else if (e.method === 'card' && !(+e.rate > 0)) { const r = await ensureDayRate(t, e.currency, e.date); if (r > 0) await storeDayRate(t, e.currency, e.date, r); }
   const n = e.split.ids.length;
   const splitTxt = n === t.members.length ? (n > 1 ? `split ${n} ways` : '') : n === 1 ? `for ${tgN(t, e.split.ids[0])}` : `split between ${e.split.ids.map(id => tgN(t, id)).join(', ')}`;
   const msg = e.review
     ? `${hi}📎 Saved “${e.title}”${readNote} but I couldn’t find the amount. Reply with /undo and resend it with the amount, e.g. “/add 3200 ${e.title.toLowerCase()}”, or it’ll be fixed in the app.`
-    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
+    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${e.method ? (e.method === 'cash' ? ' (💵 cash)' : ' (💳 card)') : ''}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
   const sent = await tgSay(m.chat.id, msg, m.message_id);
   if (sent && sent.message_id) { e.via.botMsg = sent.message_id; await saveExpense(e); }
   return 1;
@@ -2308,6 +2465,7 @@ async function renderSettings() {
       <div class="card menu">
         <button id="bk"><span>💾</span><div>Back up everything<br><small class="muted">Trips, expenses and receipt photos in one file</small></div></button>
         <button id="rs"><span>♻️</span><div>Restore from backup<br><small class="muted">Replaces what’s on this phone</small></div></button>
+        <button id="imT"><span>📥</span><div>Import a trip<br><small class="muted">From a trip backup (or any backup) — adds to what’s here</small></div></button>
       </div>
       <p class="hint" id="usage"></p>
       <p class="hint">Everything is stored only on this phone. Uninstalling the app deletes it — back up before switching phones.</p>
@@ -2321,7 +2479,7 @@ async function renderSettings() {
   };
   drawCats();
   $('#addCat').onclick = async () => { S.settings.categories.push({ id: uid(), name: 'New category', icon: '🏷️', color: '#14b8a6' }); await saveSettings(); drawCats(); const ins = $$('#cats .n'); ins[ins.length - 1].select(); };
-  $('#bk').onclick = backup; $('#rs').onclick = restore;
+  $('#bk').onclick = backup; $('#rs').onclick = restore; $('#imT').onclick = importTrips;
   const tkSave = async () => { const v = $('#tk').value.trim(); if (v !== (S.settings.tgToken || '')) { S.settings.tgToken = v; S.settings.tgBotName = ''; S.settings.tgOffset = 0; await saveSettings(); } };
   $('#tk').onchange = async () => { await tkSave(); toast($('#tk').value.trim() ? 'Token saved — tap Test' : 'Token removed'); };
   $('#tkTest').onclick = async () => {

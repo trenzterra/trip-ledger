@@ -1371,6 +1371,7 @@ async function geminiReceipt(file, t, status = () => {}, signal, code = defaultC
   const kb = Math.max(1, Math.round(img.size / 1024));
   const cats = S.settings.categories.map(c => c.id);
   const schema = { type: 'OBJECT', properties: {
+    is_receipt: { type: 'BOOLEAN', description: 'True if the image is a receipt, bill, invoice, ticket or payment slip. False for anything else (scenery, food, people, screenshots of chats…).' },
     merchant: { type: 'STRING', description: 'Shop / business name as printed. If not in English, add an English name or transliteration in brackets.' },
     total: { type: 'NUMBER', description: 'Final amount actually paid (after tax, service charge and discounts; ignore cash tendered and change).' },
     currency: { type: 'STRING', description: 'ISO 4217 code of the total, e.g. JPY.' },
@@ -1411,6 +1412,7 @@ async function geminiReceipt(file, t, status = () => {}, signal, code = defaultC
     title: (d.merchant || '').trim().slice(0, 60) || null, category: cats.includes(d.category) ? d.category : null,
     chargedHome: +d.charged_home > 0 ? round2(+d.charged_home) : null,
     method: d.payment_method === 'card' || d.payment_method === 'cash' ? d.payment_method : null,
+    notReceipt: d.is_receipt === false,
     itemList: items.map(i => ({ name: String(i.name).slice(0, 50), amount: +i.amount > 0 ? (ZERO_DEC.has(cur) ? Math.round(+i.amount) : round2(+i.amount)) : 0 })),
     text: [d.merchant, d.date, ...items.map(i => `${i.name}  ${i.amount ?? ''}`), `TOTAL ${d.total} ${cur}`, +d.charged_home > 0 ? `Charged ${d.charged_home} ${t.home}` : ''].filter(Boolean).join('\n'),
     meta,
@@ -2032,12 +2034,19 @@ async function tgApi(method, params = {}) {
   }
   return j.result;
 }
-async function tgDownload(fileId) {
+async function tgDownload(fileId, mime = 'image/jpeg') {
   const f = await tgApi('getFile', { file_id: fileId });
   const url = `https://api.telegram.org/file/bot${S.settings.tgToken.trim()}/${f.file_path}`;
   const H = tgHttp();
-  if (H) { const r = await H.get({ url, responseType: 'blob', connectTimeout: 15000, readTimeout: 60000 }); return b64ToBlob(r.data, 'image/jpeg'); }
-  const r = await fetchT(url, 60000); const b = await r.blob(); return b.type.startsWith('image/') ? b : new Blob([b], { type: 'image/jpeg' });
+  if (H) { const r = await H.get({ url, responseType: 'blob', connectTimeout: 15000, readTimeout: 60000 }); return b64ToBlob(typeof r.data === 'string' ? r.data : '', mime); }
+  const r = await fetchT(url, 60000); const b = await r.blob(); return b.type === mime ? b : new Blob([b], { type: mime });
+}
+// the receipt in a message: a photo, or an image / PDF sent as a file
+function tgMedia(m) {
+  if (m.photo && m.photo.length) return { id: m.photo[m.photo.length - 1].file_id, mime: 'image/jpeg', name: 'telegram-receipt.jpg' };
+  const d = m.document;
+  if (d && /^(image\/(jpeg|png|webp|heic|heif)|application\/pdf)$/i.test(d.mime_type || '')) return { id: d.file_id, mime: d.mime_type.toLowerCase(), name: d.file_name || (d.mime_type === 'application/pdf' ? 'receipt.pdf' : 'receipt.jpg') };
+  return null;
 }
 const tgSay = (chat, text, replyTo) => tgApi('sendMessage', { chat_id: chat, text, ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}) }).catch(e => console.warn('tg send', e));
 const tgN = (t, id) => { const m = t.members.find(x => x.id === id); return m ? (m.tgName || m.name) : '?'; };
@@ -2240,7 +2249,7 @@ Who to split with (anywhere in the message; default is everyone):
 Change it later: reply to the expense (or my ✓) with
   /split with Alex · /split Alex Ben · /split except Ben · /split everyone
   /split paid by Ben between Alex and Bella
-Receipt: send a photo with the caption /add (or send it to me privately) and I'll read it.
+Receipt: just post a photo of it (or the PDF) — I'll read it. Add a caption to set the amount or who to split with, e.g. “for Alex & Ben”.
 
 /balance — who pays whom
 /summary — totals, everyone’s share and who pays whom
@@ -2276,7 +2285,8 @@ async function tgHandle(u) {
     if (priv && (cmd || m.photo || raw)) await tgSay(m.chat.id, 'I don’t know which trip you’re on yet. Post /join in your trip’s group chat first, then you can send me receipts here.', m.message_id);
     return 0;
   }
-  const relevant = cmd || priv || tgStartsWithAmount(raw) || (m.photo && /^(r|receipt)\b/i.test(raw));
+  const media = tgMedia(m);
+  const relevant = cmd || priv || tgStartsWithAmount(raw) || !!media;
   if (!relevant) return 0;
   if (cmd && !['add', 'join', 'start', 'help', 'balance', 'summary', 'list', 'undo', 'split'].includes(cmd)) return 0;
   const { m: mem, isNew } = await tgMember(t, m.from);
@@ -2314,31 +2324,41 @@ async function tgHandle(u) {
     method: p.method || t.lastMethod || 'card',
   };
   let readNote = '';
-  if (m.photo && m.photo.length) {
+  if (media) {
+    let blob, rid;
     try {
-      const blob = await tgDownload(m.photo[m.photo.length - 1].file_id);
-      const stored = await compressImage(blob);
-      const rid = uid();
+      blob = await tgDownload(media.id, media.mime);
+      const stored = blob.type.startsWith('image/') ? await compressImage(blob) : blob;
+      rid = uid();
       await db.put('receipts', { id: rid, expenseId: e.id, blob: stored });
-      e.receipts.push({ id: rid, type: stored.type, name: 'telegram-receipt.jpg' });
-      if (!p.amount) {
-        const useGem = S.settings.ocrEngine === 'gemini' && (S.settings.geminiKey || '').trim();
-        try {
-          const r = useGem ? await geminiReceipt(blob, t, undefined, undefined, e.currency) : parseReceipt(await runOCR(blob, t, e.currency), t, e.currency);
-          if (r.amount) { e.amount = r.amount; if (tripCodes(t).includes(r.currency)) e.currency = r.currency; }
-          if (r.title && !e.title) e.title = r.title;
-          if (r.date) e.date = r.date;
-          if (r.category && !/#/.test(arg)) e.category = r.category;
-          if (r.chargedHome && e.currency !== t.home) e.homeAmount = r.chargedHome;
-          if (r.method && !p.method) e.method = r.method;
-          if (r.itemList && r.itemList.length) e.items = r.itemList.map(i => ({ id: uid(), name: i.name, amount: i.amount, ids: [] }));
-          readNote = useGem ? ' (read by Gemini)' : ' (read on-device)';
-        } catch (err) { readNote = ''; }
-      }
+      e.receipts.push({ id: rid, type: stored.type, name: media.name });
     } catch (err) { console.warn('tg photo', err); readNote = ' (couldn’t download the photo)'; }
+    if (blob) {
+      const gemKey = (S.settings.geminiKey || '').trim();
+      let r = null, how = '';
+      if (gemKey) { try { r = await geminiReceipt(blob, t, undefined, undefined, e.currency); how = 'Gemini'; } catch (err) { console.warn('tg gemini', err); readNote = /free limit/i.test(err.message || '') ? ' (Gemini’s free limit is used up for now)' : /key/i.test(err.message || '') ? ' (the Gemini key was rejected)' : ' (Gemini couldn’t read it)'; } }
+      if (!r && blob.type.startsWith('image/')) { try { r = parseReceipt(await runOCR(blob, t, e.currency), t, e.currency); how = 'on-device'; } catch (err) { if (!gemKey) readNote = ''; } }
+      // a photo with no caption that isn't a receipt (scenery, selfies…): ignore it quietly
+      const captioned = !!(arg.trim() || p.amount);
+      if (!captioned && r && (r.notReceipt || !r.amount)) {
+        if (rid) await db.del('receipts', rid);
+        if (r && !r.notReceipt && !r.amount && (r.title || (r.itemList || []).length)) { await tgSay(m.chat.id, `${hi}🧾 That looks like a receipt but I couldn’t find the total. Send it again with the amount, e.g. “/add 3200 ${(r.title || 'lunch').toLowerCase()}”.`, m.message_id); return 1; }
+        return isNew ? 1 : 0;
+      }
+      if (r) {
+        if (!p.amount && r.amount) { e.amount = r.amount; if (!p.explicitCur && tripCodes(t).includes(r.currency)) e.currency = r.currency; }
+        if (!p.title && r.title) e.title = r.title;
+        if (r.date) e.date = r.date;
+        if (r.category && !/#/.test(arg) && !p.title) e.category = r.category;
+        if (r.chargedHome && e.currency !== t.home && (!p.amount || r.amount === p.amount)) e.homeAmount = r.chargedHome;
+        if (r.method && !p.method) e.method = r.method;
+        if (r.itemList && r.itemList.length) e.items = r.itemList.map(i => ({ id: uid(), name: i.name, amount: i.amount, ids: [] }));
+        readNote = ` (read by ${how})`;
+      }
+    }
   }
   if (!(e.amount > 0)) { e.amount = 0; e.review = true; }
-  if (!e.title) e.title = catOf(e.category).name;
+  if (!e.title) e.title = media ? 'Receipt' : catOf(e.category).name;
   await saveExpense(e);
   if ((p.explicitCur || e.currency !== p.currency) && e.currency !== t.home && t.lastCur !== e.currency) { t.lastCur = e.currency; await saveTrip(t); }
   if (e.currency === t.home) { delete e.method; await saveExpense(e); }
@@ -2387,11 +2407,17 @@ function telegramSheet(t) {
   }
   if (t.tgChat) {
     const el = openSheet(`<h2><span>Telegram group</span></h2>
-      <div class="card" style="padding:14px;margin-bottom:12px"><b>📨 Linked to “${esc(t.tgTitle || 'group')}”</b><p class="hint" style="margin:6px 0 0">Last synced ${esc(tgAgo())}. New messages are picked up whenever the app is open (Telegram keeps them for 24 hours).</p></div>
+      <div class="card" style="padding:14px;margin-bottom:12px"><b>📨 Linked to “${esc(t.tgTitle || 'group')}”</b><p class="hint" style="margin:6px 0 0">Last synced ${esc(tgAgo())}. New messages are picked up whenever the app is open (Telegram keeps them for 24 hours).</p><p class="hint" id="tgPriv" style="margin:6px 0 0"></p></div>
       <div class="card" style="padding:12px 14px;font-size:13.5px;line-height:1.55;margin-bottom:12px"><b>What members can send</b><br>
         <code>3200 ramen</code> — expense they paid, split with everyone<br><code>/add 45 taxi for me</code> — only for them<br><code>/add 120 dinner with Alex</code><br><code>/add 60 SGD hotel paid by Ben #hotel</code><br>📷 photo with caption <code>/add</code> — read automatically<br><code>/balance /summary /list /undo /join /help</code></div>
       <div class="actions"><button class="btn danger" id="unlink">Unlink</button><button class="btn" id="sync">Sync now</button></div>`);
     $('#sync', el).onclick = async () => { await closeSheetAndWait(); syncTelegram({ manual: true }); };
+    tgApi('getMe').then(async me => {
+      S.settings.tgReadsAll = !!me.can_read_all_group_messages; await saveSettings();
+      const pv = $('#tgPriv', el); if (!pv) return;
+      pv.innerHTML = me.can_read_all_group_messages ? '✓ The bot can see photos and normal messages in the group.'
+        : '<b class="neg">⚠️ Privacy mode is on</b> — photos and messages like “3200 ramen” aren’t delivered to the bot, only /commands. In @BotFather: <code>/setprivacy</code> ▸ your bot ▸ <b>Disable</b>, then remove the bot from the group and add it back.';
+    }).catch(() => {});
     $('#unlink', el).onclick = async () => {
       if (!await ask('Unlink group?', 'Expenses already added stay. New messages from the group will be ignored.', 'Unlink', true)) return;
       delete t.tgChat; delete t.tgTitle; await saveTrip(t); await closeSheetAndWait(); rerender(); toast('Unlinked');
@@ -2488,8 +2514,9 @@ async function renderSettings() {
     try {
       const me = await tgApi('getMe');
       await tgApi('deleteWebhook', { drop_pending_updates: false }).catch(() => {});
-      S.settings.tgBotName = me.username; await saveSettings();
-      $('#tkInfo').textContent = `Connected to @${me.username}. Now open a trip ▸ ⋯ ▸ Link a Telegram group.`;
+      S.settings.tgBotName = me.username; S.settings.tgReadsAll = !!me.can_read_all_group_messages; await saveSettings();
+      $('#tkInfo').innerHTML = me.can_read_all_group_messages ? `Connected to @${esc(me.username)}. Now open a trip ▸ ⋯ ▸ Link a Telegram group.`
+        : `Connected to @${esc(me.username)}, but <b class="neg">privacy mode is on</b>: in groups the bot only gets messages that start with /, so photos and “3200 ramen” never reach it. In @BotFather send <code>/setprivacy</code>, pick the bot, choose <b>Disable</b> — then remove the bot from the group and add it back (Telegram only applies it on re-adding).`;
       toast('✓ Connected to @' + me.username);
     } catch (e) { toast('✗ ' + (e.message || e)); }
     b.disabled = false; b.textContent = 'Test';

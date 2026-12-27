@@ -2167,30 +2167,45 @@ function tgParse(text, t, sender) {
   if (sc.unknown.length) out.warn = `I don’t know ${sc.unknown.join(', ')} yet — they need to send /join in this group first. ${sc.ids && sc.ids.length ? '' : 'Split with everyone for now; '}fix it with /split once they’ve joined.`;
   out.unknown = sc.unknown;
   s = ' ' + sc.rest + ' ';
-  // amount (+currency) anywhere; first one wins
-  const re = /(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|\brm|\brp|\b[a-z]{3}(?=\s*\d))?\s*(?<![\d.,])(\d[\d,]*(?:\.\d{1,2})?)(?![\d])\s*(k\b)?\s*(円|元|원|บาท|\b[a-z]{3}\b)?/i;
-  const m = s.match(re);
-  if (m) {
+  // amounts (+currency) anywhere. One amount: that's the expense. Two amounts in the trip currency and the home
+  // currency ("3200 JPY (S$28.50)", "¥3,200 = 28.50 SGD"): the foreign one is the expense, the home one is what was charged.
+  const re = /(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|\brm|\brp|\b[a-z]{3}(?=\s*\d))?\s*(?<![\d.,])(\d[\d,]*(?:\.\d{1,2})?)(?![\d])\s*(k\b)?\s*(円|元|원|บาท|\b[a-z]{3}\b)?/gi;
+  const code = c => { const u = c.toUpperCase(); return /^[A-Z]{3}$/.test(u) && (CURRENCIES.includes(u) || allowed.includes(u)) ? u : null; };
+  const toks = [];
+  for (const m of s.matchAll(re)) {
+    if (!m[2]) continue;
     let cur = null;
     const pre = (m[1] || '').toLowerCase(), post = (m[4] || '').toLowerCase();
-    const code = c => { const u = c.toUpperCase(); return /^[A-Z]{3}$/.test(u) && (CURRENCIES.includes(u) || allowed.includes(u)) ? u : null; };
     if (pre) cur = TG_CUR[pre] !== undefined ? TG_CUR[pre] : code(pre);
-    if (!cur && post) cur = TG_CUR[post] !== undefined ? TG_CUR[post] : code(post);
+    const postCur = post ? (TG_CUR[post] !== undefined ? TG_CUR[post] : code(post)) : null;
+    if (!cur && postCur) cur = postCur;
     if (pre === '$' && !cur) { const dollars = ['SGD', 'USD', 'AUD', 'HKD', 'TWD', 'NZD', 'CAD']; cur = dollars.includes(def) ? def : (allowed.find(c => dollars.includes(c) && c !== t.home) || t.home); }
     if ((cur === 'JPY' || cur === 'CNY') && !allowed.includes(cur)) { const sib = cur === 'JPY' ? 'CNY' : 'JPY'; if (allowed.includes(sib)) cur = sib; }
-    let v = parseMoney(m[2], cur || def);
-    if (m[3]) v *= 1000;
-    if (v > 0) {
-      out.amount = v;
-      if (cur && !allowed.includes(cur)) { out.badCur = cur; cur = def; }
-      else if (cur) out.explicitCur = true;
-      out.currency = cur || def;
-      const used = m[0]; const keepPost = post && !(TG_CUR[post] !== undefined || code(post)) ? ' ' + m[4] : '';
-      s = s.replace(used, ' ' + keepPost + ' ');
-    }
+    let v = parseMoney(m[2], cur || def); if (m[3]) v *= 1000;
+    if (!(v > 0)) continue;
+    const explicit = !!(pre || postCur);
+    toks.push({ text: m[0], v, cur, explicit, keepPost: post && !postCur ? ' ' + m[4] : '' });
+    if (toks.length >= 4) break;
+  }
+  const withCur = toks.filter(x => x.explicit && x.cur);
+  const homeTok = withCur.find(x => x.cur === t.home), forTok = withCur.find(x => x.cur !== t.home && allowed.includes(x.cur));
+  const take = (x, cur) => { s = s.replace(x.text, ' ' + x.keepPost + ' '); return cur; };
+  if (homeTok && forTok && homeTok !== forTok) {
+    out.amount = forTok.v; out.currency = take(forTok, forTok.cur); out.explicitCur = true;
+    out.homeAmount = round2(homeTok.v); take(homeTok);
+  } else if (toks.length) {
+    const x = toks[0]; let cur = x.cur;
+    out.amount = x.v;
+    if (cur && !allowed.includes(cur)) { out.badCur = cur; cur = def; }
+    else if (cur && x.explicit) out.explicitCur = true;
+    out.currency = cur || def;
+    take(x);
+    const other = withCur.find(y => y !== x && y.cur && y.cur !== out.currency);
+    if (other && !out.badCur) take(other);
+    if (other && !out.badCur) out.warn = `I saw amounts in ${out.currency} and ${other.cur} — I recorded ${fmtX(out.amount, out.currency)}. To give the ${t.home} amount you were charged, write it like “3200 JPY (${t.home} 28.50)”.`;
   }
   if (out.amount != null) out.amount = ZERO_DEC.has(out.currency) ? Math.round(out.amount) : round2(out.amount);
-  let title = s.replace(/\s+/g, ' ').trim().replace(/^[-–:,.]+|[-–:,.]+$/g, '').trim();
+  let title = s.replace(/[()\[\]=≈~]|\bcharged\b|\bwhich is\b/gi, ' ').replace(/\s+/g, ' ').trim().replace(/^[-–:,./]+|[-–:,./]+$/g, '').trim();
   if (title) title = title[0].toUpperCase() + title.slice(1);
   out.title = title.slice(0, 60);
   if (!out.category) out.category = guessCategory(title) || (S.settings.categories.some(c => c.id === 'other') ? 'other' : S.settings.categories[0].id);
@@ -2245,6 +2260,7 @@ Who to split with (anywhere in the message; default is everyone):
   @mentions work too: /add 80 lunch with @alex
   /add 60 SGD hotel paid by Ben  #hotel
   Add “cash” or “card” to say how it was paid: 3200 ramen cash
+  Know the ${t ? t.home : 'home'} amount charged? Give both: 3200 JPY (${t ? t.home : 'SGD'} 28.50) ramen
   /add 120 dinner paid by Ben, split between Alex and Bella
 Change it later: reply to the expense (or my ✓) with
   /split with Alex · /split Alex Ben · /split except Ben · /split everyone
@@ -2321,7 +2337,8 @@ async function tgHandle(u) {
     id: uid(), tripId: t.id, kind: 'expense', title: p.title, amount: p.amount || 0, currency: p.currency, homeAmount: '', rate: '',
     category: p.category, date: isoDate(new Date(m.date * 1000)), paidBy: p.paidBy, split: { mode: 'equal', ids: p.splitIds },
     notes: '', receipts: [], createdAt: Date.now(), via: { chat: m.chat.id, msg: m.message_id, by: m.from.id, name: mem.tgName || mem.name },
-    method: p.method || t.lastMethod || 'card',
+    method: p.method || (p.homeAmount ? 'card' : t.lastMethod || 'card'),
+    ...(p.homeAmount ? { homeAmount: p.homeAmount } : {}),
   };
   let readNote = '';
   if (media) {
@@ -2350,7 +2367,7 @@ async function tgHandle(u) {
         if (!p.title && r.title) e.title = r.title;
         if (r.date) e.date = r.date;
         if (r.category && !/#/.test(arg) && !p.title) e.category = r.category;
-        if (r.chargedHome && e.currency !== t.home && (!p.amount || r.amount === p.amount)) e.homeAmount = r.chargedHome;
+        if (r.chargedHome && e.currency !== t.home && !p.homeAmount && (!p.amount || r.amount === p.amount)) e.homeAmount = r.chargedHome;
         if (r.method && !p.method) e.method = r.method;
         if (r.itemList && r.itemList.length) e.items = r.itemList.map(i => ({ id: uid(), name: i.name, amount: i.amount, ids: [] }));
         readNote = ` (read by ${how})`;
@@ -2367,7 +2384,7 @@ async function tgHandle(u) {
   const splitTxt = n === t.members.length ? (n > 1 ? `split ${n} ways` : '') : n === 1 ? `for ${tgN(t, e.split.ids[0])}` : `split between ${e.split.ids.map(id => tgN(t, id)).join(', ')}`;
   const msg = e.review
     ? `${hi}📎 Saved “${e.title}”${readNote} but I couldn’t find the amount. Reply with /undo and resend it with the amount, e.g. “/add 3200 ${e.title.toLowerCase()}”, or it’ll be fixed in the app.`
-    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${e.method ? (e.method === 'cash' ? ' (💵 cash)' : ' (💳 card)') : ''}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
+    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${e.currency !== t.home && +e.homeAmount > 0 ? `${fmtX(e.amount, e.currency)} = ${fmtX(+e.homeAmount, t.home)} charged (1 ${e.currency} = ${+(e.homeAmount / e.amount).toPrecision(4)} ${t.home})` : moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${e.method ? (e.method === 'cash' ? ' (💵 cash)' : ' (💳 card)') : ''}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
   const sent = await tgSay(m.chat.id, msg, m.message_id);
   if (sent && sent.message_id) { e.via.botMsg = sent.message_id; await saveExpense(e); }
   return 1;

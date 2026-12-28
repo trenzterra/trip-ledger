@@ -2079,7 +2079,37 @@ async function tgMember(t, from) {
 }
 const TG_CUR = { 's$': 'SGD', 'us$': 'USD', '$': null, '¥': 'JPY', '￥': 'JPY', '円': 'JPY', '元': 'CNY', '€': 'EUR', '£': 'GBP', '₩': 'KRW', '원': 'KRW', '฿': 'THB', 'บาท': 'THB', '₫': 'VND', '₱': 'PHP', '₹': 'INR', 'rm': 'MYR', 'rp': 'IDR', 'nt$': 'TWD', 'hk$': 'HKD', 'a$': 'AUD' };
 const TG_AMT = /^\s*(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|rm|rp|[a-z]{3}(?=\s*\d))?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k\b)?\s*(円|元|원|บาท|[a-z]{3}\b)?/i;
-const tgStartsWithAmount = s => { const m = String(s || '').match(TG_AMT); return !!(m && m[2] && (m.index === 0)); };
+const tgStartsWithAmount = s => {
+  const m = String(s || '').match(TG_AMT);
+  if (!(m && m[2] && m.index === 0)) return false;
+  const pre = (m[1] || '').toLowerCase();
+  return !pre || TG_CUR[pre] !== undefined || /^[a-z]{3}$/.test(pre) && CURRENCIES.includes(pre.toUpperCase()); // "bus 75", "day 3" aren't money
+};
+// "ramen 3200", "dinner ¥12,000 cash with Alex", "taxi 45 sgd for me" — description first, then the amount.
+// Ordinary chat with numbers in it ("meet at 7", "room 1203", "bus 75", "we are 4 people") is left alone.
+function tgNameFirst(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s.length > 120 || /[?]/.test(s) || /\n/.test(s)) return false;
+  const low = s.toLowerCase();
+  if (/\b\d{1,2}:\d{2}\b|\b\d{1,2}\s?(am|pm)\b|\b(at|by|before|after|around|till|until|from|in)\s+\d/.test(low)) return false;      // times
+  if (/\d{7,}|\b\d{1,2}[\/-]\d{1,2}([\/-]\d{2,4})?\b/.test(low)) return false;                                                          // phones, dates
+  if (/\b(room|rm|gate|platform|terminal|flight|seat|bus|train|line|exit|floor|level|lvl|no\.?|number|#|bay|block|blk|unit|car|coach|carriage|code|pin|otp)\s*\d/.test(low)) return false;
+  if (/\d\s*(min|mins|minutes|hours?|hrs?|km|kms|m\b|metres?|meters?|people|pax|ppl|persons?|days?|nights?|weeks?|times|x\b|%|th\b|st\b|nd\b|rd\b|stars?|kg|g\b|ml|l\b|degrees?|°|years?|yrs?|yo\b)/.test(low)) return false;
+  // a number with a currency anywhere (¥3,200 · 45 sgd · S$12) is clearly money
+  const cur = /(s\$|us\$|nt\$|hk\$|a\$|[$¥￥€£₩฿₫₱₹]|\brm|\brp)\s*\d|\d[\d,.]*\s*k?\s*(円|元|원|บาท)|\d[\d,.]*\s*k?\s*\b(sgd|usd|jpy|krw|thb|myr|idr|vnd|php|twd|hkd|cny|rmb|eur|gbp|aud|nzd|cad|chf|inr|aed|mop)\b|\b(sgd|usd|jpy|krw|thb|myr|idr|vnd|php|twd|hkd|cny|eur|gbp|aud|nzd|cad|chf|inr|mop)\s*\d/i;
+  const words = s.replace(/[^\p{L}\d\s.,¥$€£₩฿]/gu, ' ').split(/\s+/).filter(Boolean);
+  if (cur.test(s)) return words.length <= 14 && /^[\p{L}]/u.test(s);
+  // plain number: "<a few words> <amount>" optionally followed by cash/card, split, paid by, #category
+  const tail = /(\s+(cash|card|by card|in cash|paid in cash|visa|apple pay|#\S+|(for|with|split( with| between)?|between|except|paid by|among)\s+[\p{L}@][\p{L}\d_@&, ]*))*\s*$/iu;
+  const core = s.replace(tail, '').trim();
+  const m = core.match(/^([\p{L}][\p{L}'’&\- ]{1,40}?)\s+(\d[\d,]*(?:\.\d{1,2})?k?)$/u);
+  if (!m) return false;
+  const nameWords = m[1].trim().split(/\s+/);
+  if (nameWords.length > 5) return false;
+  if (/^(i|we|you|he|she|they|it|it's|its|let's|lets|is|are|was|were|see|meet|call|text|wait|ok|okay|yes|no|maybe|haha|hahaha|lol|lmao|thanks|thx|got|need|want|have|has|had|only|just|about|around|like|almost|nearly|over|under|total|left|still|another|after|before|day|days|page|chapter|episode|level|version|flight|flights|bus|gate|room|platform|seat|terminal|line|exit|track|score|round|game|week|month|year|hotel room)$/i.test(nameWords[0])) return false;
+  if (/^(only|just|about|around|like|almost|nearly|over|under|left|is|are|was|were|be|than|of|to|the|a|an|and|or)$/i.test(nameWords[nameWords.length - 1])) return false;
+  return true;
+}
 // Find a trip member from a word in a message: "@tg12345" (a mention of someone without a username),
 // "@username", their name in the app, or their Telegram first name. Prefix matches only when unambiguous.
 function tgFindMember(t, sender, word) {
@@ -2181,7 +2211,7 @@ function tgParse(text, t, sender) {
     if (!cur && postCur) cur = postCur;
     if (pre === '$' && !cur) { const dollars = ['SGD', 'USD', 'AUD', 'HKD', 'TWD', 'NZD', 'CAD']; cur = dollars.includes(def) ? def : (allowed.find(c => dollars.includes(c) && c !== t.home) || t.home); }
     if ((cur === 'JPY' || cur === 'CNY') && !allowed.includes(cur)) { const sib = cur === 'JPY' ? 'CNY' : 'JPY'; if (allowed.includes(sib)) cur = sib; }
-    let v = parseMoney(m[2], cur || def); if (m[3]) v *= 1000;
+    let v = m[3] ? parseFloat(m[2].replace(/,/g, '')) * 1000 : parseMoney(m[2], cur || def);
     if (!(v > 0)) continue;
     const explicit = !!(pre || postCur);
     toks.push({ text: m[0], v, cur, explicit, keepPost: post && !postCur ? ' ' + m[4] : '' });
@@ -2251,6 +2281,7 @@ function tgHelp(t) {
 
 Add an expense you paid (split with everyone):
   ${ZERO_DEC.has(dc) ? '3200' : '25'} ramen  (in ${dc || 'the trip currency'} — or add a code, e.g. 15000 KRW)
+  ramen ${ZERO_DEC.has(dc) ? '3200' : '25'}  — the name can come first too
 
 Who to split with (anywhere in the message; default is everyone):
   /add 45 taxi for me — only you
@@ -2302,7 +2333,7 @@ async function tgHandle(u) {
     return 0;
   }
   const media = tgMedia(m);
-  const relevant = cmd || priv || tgStartsWithAmount(raw) || !!media;
+  const relevant = cmd || priv || tgStartsWithAmount(raw) || tgNameFirst(raw) || !!media;
   if (!relevant) return 0;
   if (cmd && !['add', 'join', 'start', 'help', 'balance', 'summary', 'list', 'undo', 'split'].includes(cmd)) return 0;
   const { m: mem, isNew } = await tgMember(t, m.from);

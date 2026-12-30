@@ -201,6 +201,11 @@ textarea.inp{min-height:70px;resize:vertical}
 .catedit .n{flex:1}
 .catedit input[type=color]{width:46px;height:46px;border:1px solid var(--line);border-radius:12px;padding:3px;background:var(--card);flex:none}
 .muted{color:var(--muted)}
+#calcBar{position:fixed;z-index:9999;display:none;gap:4px;padding:4px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 4px 18px rgba(0,0,0,.18);align-items:center}
+#calcBar button{min-width:36px;height:34px;border-radius:8px;background:var(--line);font-weight:700;font-size:16px;color:var(--ink)}
+#calcBar button.eq{background:var(--accent);color:#fff}
+#calcBar span{font-size:13px;color:var(--muted);padding:0 6px;white-space:nowrap;max-width:110px;overflow:hidden;text-overflow:ellipsis}
+button.rest{flex:none;font-size:12px;font-weight:650;color:var(--accent);background:none;padding:6px 4px}
 </style>
 </head>
 <body>
@@ -220,7 +225,26 @@ const pad = n => String(n).padStart(2, '0');
 const isoDate = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
 const today = () => isoDate(new Date());
 const parseD = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
-const num = v => { const n = parseFloat(String(v).replace(/,/g, '')); return isFinite(n) ? n : NaN; };
+// Numbers, or simple sums typed into amount boxes: "1200+350*2", "(4500-500)/3", "15%*80", "3x1200".
+function calc(str) {
+  const s = String(str).replace(/,/g, '').replace(/(\d|\))\s*[xX×]\s*(?=[\d(.])/g, '$1*').replace(/÷/g, '/').replace(/[−–]/g, '-').replace(/\s+/g, '');
+  if (!/^[\d.+\-*/()%]+$/.test(s)) return NaN;
+  let i = 0;
+  const peek = () => s[i];
+  const fac = () => {
+    if (peek() === '-') { i++; return -fac(); }
+    if (peek() === '+') { i++; return fac(); }
+    if (peek() === '(') { i++; const v = expr(); if (peek() === ')') i++; return v; }
+    const m = /^(\d+\.?\d*|\.\d+)/.exec(s.slice(i)); if (!m) return NaN;
+    i += m[0].length; let v = parseFloat(m[0]); if (peek() === '%') { i++; v /= 100; } return v;
+  };
+  const term = () => { let v = fac(); while (peek() === '*' || peek() === '/') { const o = s[i++], r = fac(); v = o === '*' ? v * r : v / r; } return v; };
+  const expr = () => { let v = term(); while (peek() === '+' || peek() === '-') { const o = s[i++], r = term(); v = o === '+' ? v + r : v - r; } return v; };
+  const v = expr();
+  return i === s.length && isFinite(v) ? v : NaN;
+}
+const isCalc = v => { const s = String(v).trim(); if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(s)) return false; return /^[\d.,\s+\-*/×÷xX()%−–]+$/.test(s) && /[+\-*/×÷xX()%−–]/.test(s.replace(/^\s*-/, '')); };
+const num = v => { if (isCalc(v)) return calc(v); const n = parseFloat(String(v).replace(/,/g, '')); return isFinite(n) ? n : NaN; };
 const round2 = n => Math.round(n * 100) / 100;
 const Cap = window.Capacitor;
 const isNative = !!(Cap && Cap.isNativePlatform && Cap.isNativePlatform());
@@ -332,13 +356,16 @@ function baseRate(t, code, date) { const c = curInfo(t, code); return dayRate(t,
 //  - cash spending uses up the oldest cash first (FIFO).
 // Cached until any trip data changes; a draft (an expense or exchange being edited) can be swapped in for previews.
 const ledgerCache = new Map();
+// How much of an expense was paid in cash: all of it (cash), part of it (mixed: cashAmount), or none (card).
+const cashPart = e => e.method === 'cash' ? +e.amount || 0 : e.method === 'mixed' ? Math.min(+e.cashAmount || 0, +e.amount || 0) : 0;
+const usesCash = (e, t) => isSpend(e) && e.currency !== t.home && cashPart(e) > 0;
 const byWhen = (a, b) => (a.date || '').localeCompare(b.date || '') || (a.createdAt || 0) - (b.createdAt || 0);
 const xFrom = (e, t) => e.fromCur && e.fromCur !== t.home ? e.fromCur : t.home;
 const xFromAmt = (e, t) => xFrom(e, t) === t.home ? +e.homeCost || 0 : +e.fromAmount || 0;
 function cashLedger(t, draft) {
   if (!draft) { const c = ledgerCache.get(t.id); if (c && c.ver === dataVer) return c.L; }
-  let evs = expensesOf(t.id).filter(e => (e.kind === 'exchange' && +e.amount > 0 && xFromAmt(e, t) > 0) || (isSpend(e) && e.method === 'cash' && e.currency !== t.home && +e.amount > 0));
-  if (draft) { evs = evs.filter(e => e.id !== draft.id); if ((draft.kind === 'exchange' && +draft.amount > 0 && xFromAmt(draft, t) > 0) || (isSpend(draft) && draft.method === 'cash' && draft.currency !== t.home && +draft.amount > 0)) evs.push(draft); }
+  let evs = expensesOf(t.id).filter(e => (e.kind === 'exchange' && +e.amount > 0 && xFromAmt(e, t) > 0) || usesCash(e, t));
+  if (draft) { evs = evs.filter(e => e.id !== draft.id); if ((draft.kind === 'exchange' && +draft.amount > 0 && xFromAmt(draft, t) > 0) || usesCash(draft, t)) evs.push(draft); }
   evs.sort(byWhen);
   const lots = {}, L = { spend: {}, exch: {}, cur: {} };
   const st = c => L.cur[c] = L.cur[c] || { bought: 0, spent: 0, out: 0, left: 0 };
@@ -358,8 +385,8 @@ function cashLedger(t, draft) {
       if (tc !== t.home) { (lots[tc] = lots[tc] || []).push({ date: e.date, rate: value / +e.amount, left: +e.amount }); st(tc).bought += +e.amount; }
       L.exch[e.id] = { value, from };
     } else {
-      const r = use(e.currency, +e.amount, e.date); st(e.currency).spent += +e.amount;
-      L.spend[e.id] = { rate: r.cost / +e.amount, used: r.used, short: r.short };
+      const q = cashPart(e), r = use(e.currency, q, e.date); st(e.currency).spent += q;
+      L.spend[e.id] = { rate: r.cost / q, used: r.used, short: r.short, qty: q };
     }
   }
   for (const [c, q] of Object.entries(lots)) st(c).left = q.reduce((a, l) => a + Math.max(0, l.left), 0);
@@ -375,12 +402,17 @@ function rateFor(e, t, date = e.date) {
   if (e.currency === t.home) return 1;
   if (+e.rate > 0) return +e.rate;
   if (e.method === 'cash' && isSpend(e)) { const x = cashFifo(t, e.currency)[e.id]; if (x && x.used.length) return x.rate; }
+  if (e.method === 'mixed' && isSpend(e) && +e.amount > 0) { // cash part at the cash rate, the rest at the card/day rate
+    const q = cashPart(e), x = q > 0 ? cashLedger(t).spend[e.id] : null, card = baseRate(t, e.currency, date);
+    return (q * (x && x.used.length ? x.rate : card) + (+e.amount - q) * card) / +e.amount;
+  }
   return baseRate(t, e.currency, date);
 }
 function rateSource(e, t, date = e.date) {
   if (e.currency === t.home) return '';
   if (+e.rate > 0) return 'this expense';
   if (e.method === 'cash' && isSpend(e)) { const x = cashFifo(t, e.currency)[e.id]; if (x && x.used.length) return 'cash · FIFO from exchanges'; return 'cash · no exchange recorded, trip rate'; }
+  if (e.method === 'mixed' && isSpend(e)) { const x = cashLedger(t).spend[e.id]; return `${fmt(cashPart(e), e.currency)} cash${x && x.used.length ? ' (FIFO)' : ''} + ${fmt(+e.amount - cashPart(e), e.currency)} card`; }
   if (dayRate(t, date, e.currency)) return (e.method === 'card' ? 'card · ' : '') + 'rate for ' + fmtDay(date);
   return 'trip rate';
 }
@@ -526,6 +558,58 @@ const sheets = [];
 function routeParts() { return (location.hash.slice(1) || '/').split('/').filter(Boolean); }
 function go(hash) { hideSnack(); S.sel = null; openSw = null; history.pushState({ lvl: 0, nav: true }, '', hash); render(); }
 function goBack() { S.sel = null; openSw = null; if (history.state && history.state.nav) history.back(); else { history.replaceState(null, '', '#/'); render(); } }
+// Calculator keys above any amount box (phone number pads have no + or ×); "=" or leaving the box works it out.
+const CALC_SEL = 'input[inputmode="decimal"]';
+const calcFmt = v => String(+(Math.round(v * 100) / 100).toFixed(2));
+function calcCommit(inp) {
+  if (!inp || !isCalc(inp.value)) return;
+  const v = calc(inp.value); if (!isFinite(v)) return;
+  inp.value = calcFmt(v); inp.dispatchEvent(new Event('input', { bubbles: true }));
+}
+(() => {
+  const bar = document.createElement('div'); bar.id = 'calcBar';
+  bar.innerHTML = ['+', '−', '×', '÷', '(', ')'].map(k => `<button type="button" data-k="${k}">${k}</button>`).join('') + '<span id="calcRes"></span><button type="button" class="eq" data-k="=">=</button>';
+  let cur = null, hideT = 0;
+  const place = () => {
+    if (!cur) return; const r = cur.getBoundingClientRect(); if (!r.width) return;
+    const w = bar.offsetWidth || 300, left = Math.max(6, Math.min(window.innerWidth - w - 6, r.right - w));
+    bar.style.left = left + 'px'; bar.style.top = Math.max(6, r.top - 44) + 'px';
+  };
+  const showRes = () => { const sp = bar.querySelector('#calcRes'); sp.textContent = cur && isCalc(cur.value) && isFinite(calc(cur.value)) ? '= ' + (+calc(cur.value).toFixed(2)).toLocaleString() : ''; place(); };
+  const init = () => document.body.appendChild(bar);
+  document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', init) : init();
+  document.addEventListener('focusin', e => { if (e.target.matches && e.target.matches(CALC_SEL)) { clearTimeout(hideT); if (cur && cur !== e.target) calcCommit(cur); cur = e.target; bar.style.display = 'flex'; showRes(); } });
+  document.addEventListener('focusout', e => { if (e.target === cur) { const c = cur; hideT = setTimeout(() => { if (document.activeElement !== c) { calcCommit(c); bar.style.display = 'none'; cur = null; } }, 120); } });
+  document.addEventListener('input', e => { if (e.target === cur) showRes(); });
+  window.addEventListener('scroll', place, true); window.addEventListener('resize', place);
+  bar.addEventListener('pointerdown', e => e.preventDefault());
+  bar.addEventListener('mousedown', e => e.preventDefault());
+  bar.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b || !cur) return;
+    const k = b.dataset.k;
+    if (k === '=') { calcCommit(cur); showRes(); return; }
+    const ins = { '−': '-', '×': '*', '÷': '/' }[k] || k;
+    const st = cur.selectionStart ?? cur.value.length, en = cur.selectionEnd ?? cur.value.length;
+    cur.value = cur.value.slice(0, st) + ins + cur.value.slice(en);
+    try { cur.setSelectionRange(st + ins.length, st + ins.length); } catch {}
+    cur.dispatchEvent(new Event('input', { bubbles: true })); cur.focus();
+  });
+})();
+// "Rest" buttons beside a group of amount boxes: fills one box with whatever's left of the total.
+function addRest(box, sel, total, zeroDec, after) {
+  $$(sel, box).forEach(inp => {
+    if (inp.previousElementSibling && inp.previousElementSibling.classList.contains('rest')) return;
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'rest'; b.textContent = 'Rest';
+    b.onclick = () => {
+      const tot = total(); if (!(tot > 0)) return toast('Enter the total first');
+      const others = $$(sel, box).filter(i => i !== inp).reduce((a, i) => a + (num(i.value) > 0 ? num(i.value) : 0), 0);
+      const v = Math.max(0, tot - others);
+      inp.value = zeroDec() ? Math.round(v) : round2(v);
+      inp.dispatchEvent(new Event('input', { bubbles: true })); after && after();
+    };
+    inp.before(b);
+  });
+}
 function openSheet(html, opts = {}) {
   $('#toast').classList.remove('show');
   const wrap = document.createElement('div');
@@ -802,7 +886,7 @@ function exRow(e, t) {
   if (multi) sub.push(esc(payerNames(e, t)) + ' paid');
   if ((e.receipts || []).length) sub.push('📎' + e.receipts.length);
   if ((e.items || []).length) sub.push('🧾' + e.items.length);
-  if (foreign && e.method) { const x = e.method === 'cash' ? cashFifo(t, e.currency)[e.id] : null; sub.push(e.method === 'cash' ? (x && x.short ? '💵⚠️' : '💵') : '💳'); }
+  if (foreign && e.method) { const x = e.method !== 'card' ? cashLedger(t).spend[e.id] : null; sub.push((e.method === 'cash' ? '💵' : e.method === 'mixed' ? '💵💳' : '💳') + (x && x.short ? '⚠️' : '')); }
   if (e.via) sub.push('📨');
   if (e.review) sub.unshift('<span class="review">⚠️ Needs amount</span>');
   return swipeWrap(`<button class="ex sw-fg ${S.sel && S.sel.has(e.id) ? 'sel' : ''}" data-id="${e.id}"><div class="ck">✓</div><div class="ic" style="background:${c.color}22">${c.icon}</div>
@@ -1474,7 +1558,7 @@ function expenseSheet(t, exp) {
     paidBy: me, split: { mode: 'equal', ids: t.members.map(m => m.id) }, notes: '', receipts: [], createdAt: Date.now(),
   };
   if (!f.split) f.split = { mode: 'equal', ids: [me] };
-  if (!f.method) f.method = isNew ? (t.lastMethod || 'card') : 'card';
+  if (!f.method) f.method = isNew ? (t.lastMethod === 'cash' ? 'cash' : 'card') : 'card';
   f.items = (f.items || []).map(i => ({ id: i.id || uid(), name: i.name || '', amount: i.amount === '' || i.amount == null ? '' : i.amount, ids: [...(i.ids || [])] }));
   const added = []; const removed = []; const urls = [];
   const foreignTrip = tripCurs(t).length > 0;
@@ -1486,7 +1570,7 @@ function expenseSheet(t, exp) {
     <div id="scanMsg"></div>
     <div class="field"><div class="amtbox"><input id="ea" inputmode="decimal" placeholder="0.00" value="${f.amount === '' || f.review ? '' : f.amount}">
       ${foreignTrip ? `<div class="seg" id="cur">${codes.map(c => `<button data-c="${c}">${c}</button>`).join('')}</div>` : `<b class="muted">${t.home}</b>`}</div>
-      <div id="conv"><div id="pmRow" style="display:flex;align-items:center;gap:8px;margin:8px 2px 0"><span class="flabel" style="margin:0">Paid with</span><span class="seg" id="pm"><button data-m="card">💳 Card</button><button data-m="cash">💵 Cash</button></span></div><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
+      <div id="conv"><div id="pmRow" style="display:flex;align-items:center;gap:8px;margin:8px 2px 0"><span class="flabel" style="margin:0">Paid with</span><span class="seg" id="pm"><button data-m="card">💳 Card</button><button data-m="cash">💵 Cash</button><button data-m="mixed">Both</button></span></div><div id="mixRow"></div><p class="hint" id="convLine"></p><div id="adv"></div></div></div>
     <div class="field"><input class="inp" id="et" placeholder="What was it? (e.g. Ichiran ramen)" value="${esc(f.title)}"></div>
     <div class="field"><label>Category</label><div class="cats">${S.settings.categories.map(c => `<button class="cat ${f.category === c.id ? 'on' : ''}" data-cat="${c.id}"><i>${c.icon}</i>${esc(c.name)}</button>`).join('')}</div></div>
     <div class="field"><label>Date</label><input type="date" class="inp" id="ed" value="${f.date}"></div>
@@ -1506,10 +1590,16 @@ function expenseSheet(t, exp) {
   const curDate = () => $('#ed', el).value || f.date;
   // card: the day's rate (fetched if the trip has none for that date); cash: FIFO from your cash exchanges
   let fetched = null, fetching = false;
-  const draft = () => ({ id: f.id, method: f.method, currency: f.currency, amount: num(amtEl.value) || 0, date: curDate(), createdAt: f.createdAt });
-  const fifoNow = () => f.method === 'cash' ? (cashFifo(t, f.currency, draft())[f.id] || null) : null;
+  const cashVal = () => { const i = $('#ecash', el); const v = i ? num(i.value) : +f.cashAmount; return v > 0 ? v : 0; };
+  const draft = () => ({ id: f.id, kind: 'expense', method: f.method, currency: f.currency, amount: num(amtEl.value) || 0, cashAmount: f.method === 'mixed' ? cashVal() : undefined, date: curDate(), createdAt: f.createdAt });
+  const fifoNow = () => f.method === 'cash' || (f.method === 'mixed' && cashVal() > 0) ? (cashFifo(t, f.currency, draft())[f.id] || null) : null;
+  const cardRate = () => dayRate(t, curDate(), f.currency) || (fetched && fetched.key === f.currency + '|' + curDate() ? fetched.rate : 0) || baseRate(t, f.currency, curDate());
   const autoRate = () => {
     if (f.method === 'cash') { const x = fifoNow(); if (x && x.used.length) return x.rate; }
+    if (f.method === 'mixed') {
+      const a = num(amtEl.value), q = Math.min(cashVal(), a > 0 ? a : 0), x = fifoNow(), cr = cardRate();
+      return a > 0 ? (q * (x && x.used.length ? x.rate : cr) + (a - q) * cr) / a : cr;
+    }
     return dayRate(t, curDate(), f.currency) || (f.method === 'card' && fetched && fetched.key === f.currency + '|' + curDate() ? fetched.rate : 0) || baseRate(t, f.currency, curDate());
   };
   const effRate = () => +f.rate > 0 ? +f.rate : autoRate();
@@ -1520,13 +1610,18 @@ function expenseSheet(t, exp) {
       const parts = x.used.map(u => `${fmt(u.qty, f.currency)} @ ${+u.rate.toPrecision(4)} (${fmtDay(u.date)})`).join(' + ');
       return `cash, oldest first: ${parts}${x.short ? ` + ${fmt(x.short, f.currency)} more than the cash you exchanged` : ''}`;
     }
+    if (f.method === 'mixed') {
+      const a = num(amtEl.value), q = Math.min(cashVal(), a > 0 ? a : 0), x = fifoNow(), cr = cardRate();
+      const cashR = x && x.used.length ? x.rate : cr;
+      return `${fmt(q, f.currency)} cash @ ${+cashR.toPrecision(4)}${x && x.used.length ? ' (oldest first)' : ' (no cash exchange yet)'} + ${fmt(Math.max(0, (a > 0 ? a : 0) - q), f.currency)} card @ ${+cr.toPrecision(4)}${fetching ? ' (getting day rate…)' : ''}`;
+    }
     if (dayRate(t, curDate(), f.currency)) return `card · ${f.currency} rate for ${fmtDay(curDate())}`;
     if (fetched && fetched.key === f.currency + '|' + curDate()) return `card · day rate for ${fmtDay(curDate())}`;
     if (fetching) return 'card · getting the day rate…';
     return `trip rate for ${f.currency}`;
   };
   const wantDay = () => {
-    if (f.method !== 'card' || !foreignTrip || f.currency === t.home || +f.rate > 0) return;
+    if ((f.method !== 'card' && f.method !== 'mixed') || !foreignTrip || f.currency === t.home || +f.rate > 0) return;
     const d = curDate(), c = f.currency, key = c + '|' + d;
     if (dayRate(t, d, c) || (fetched && fetched.key === key) || d > today()) return;
     fetching = true; drawConvLine();
@@ -1534,9 +1629,10 @@ function expenseSheet(t, exp) {
   };
   const drawConvLine = () => {
     const line = $('#convLine', el);
-    if (!foreignTrip || f.currency === t.home) { line.innerHTML = ''; $('#adv', el).innerHTML = ''; $('#pmRow', el).style.display = 'none'; return; }
+    if (!foreignTrip || f.currency === t.home) { line.innerHTML = ''; $('#adv', el).innerHTML = ''; $('#pmRow', el).style.display = 'none'; drawMix(); return; }
     $('#pmRow', el).style.display = '';
     $$('#pm button', el).forEach(b => b.classList.toggle('on', b.dataset.m === f.method));
+    drawMix();
     const a = num(amtEl.value), r = effRate();
     const charged = f.homeAmount !== '' && +f.homeAmount > 0;
     const x = !charged && !(+f.rate > 0) ? fifoNow() : null;
@@ -1545,6 +1641,18 @@ function expenseSheet(t, exp) {
     if (!advOpen) { line.innerHTML += ` · <a href="#" id="advBtn">Adjust rate</a>`; $('#advBtn', line).onclick = ev => { ev.preventDefault(); advOpen = true; drawAdv(); drawConvLine(); }; }
     const eh = $('#eh', el); if (eh) eh.placeholder = isFinite(a) && a > 0 ? (a * effRate()).toFixed(2) : '';
     const er = $('#er', el); if (er) er.placeholder = String(+autoRate().toPrecision(6));
+  };
+  // part cash, part card: how much was cash (the rest is card)
+  const drawMix = () => {
+    const box = $('#mixRow', el); if (!box) return;
+    if (f.method !== 'mixed' || !foreignTrip || f.currency === t.home) { if (box.innerHTML) box.innerHTML = ''; return; }
+    if (!$('#ecash', box)) {
+      box.innerHTML = `<div class="split-row" style="margin:8px 2px 0"><span>💵 Cash part (<b class="mixc"></b>)</span><input class="inp" id="ecash" inputmode="decimal" placeholder="0" value="${+f.cashAmount > 0 ? f.cashAmount : ''}"></div><div class="isum" style="margin-top:2px"><span id="mixCard"></span><span></span></div>`;
+      $('#ecash', box).oninput = () => { f.cashAmount = cashVal(); drawConvLine(); };
+    }
+    $('.mixc', box).textContent = f.currency;
+    const a = num(amtEl.value), q = cashVal();
+    $('#mixCard', box).innerHTML = a > 0 ? (q > a + 0.005 ? `<span class="neg">Cash is more than the total</span>` : `💳 Card part: <b>${fmt(Math.max(0, a - q), f.currency)}</b>`) : 'Enter the total, then how much was cash';
   };
   const drawAdv = () => {
     const box = $('#adv', el);
@@ -1570,7 +1678,7 @@ function expenseSheet(t, exp) {
   const cur = $('#cur', el);
   const drawCur = () => cur && $$('button', cur).forEach(b => b.classList.toggle('on', b.dataset.c === f.currency));
   if (cur) $$('button', cur).forEach(b => b.onclick = () => { if (f.currency !== b.dataset.c) f.rate = ''; f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); wantDay(); if (severalPay) drawPayHint(); });
-  $$('#pm button', el).forEach(b => b.onclick = () => { f.method = b.dataset.m; drawAdv(); drawConvLine(); wantDay(); });
+  $$('#pm button', el).forEach(b => b.onclick = () => { f.method = b.dataset.m; drawAdv(); drawConvLine(); wantDay(); if (f.method === 'mixed' && !cashVal()) setTimeout(() => $('#ecash', el) && $('#ecash', el).focus(), 50); });
   drawCur(); drawAdv(); drawConvLine(); wantDay();
   amtEl.oninput = () => { drawConvLine(); drawSplit(true); if (severalPay) drawPayHint(); if (typeof drawItemSum === 'function') drawItemSum(); };
   $('#ed', el).addEventListener('change', () => { drawConvLine(); wantDay(); });
@@ -1605,6 +1713,7 @@ function expenseSheet(t, exp) {
       const left = (isFinite(a) ? a : 0) - sum;
       if (amountOnly && $('.split-row', box)) { $('.hint', box).innerHTML = remainHint(left); return; }
       box.innerHTML = t.members.map(m => `<div class="split-row"><span>${esc(m.name)}</span><input class="inp" inputmode="decimal" data-x="${m.id}" value="${am[m.id] ?? ''}" placeholder="0"></div>`).join('') + `<p class="hint">${remainHint(left)}</p>`;
+      addRest(box, '[data-x]', () => num(amtEl.value), () => ZERO_DEC.has(f.currency));
       $$('[data-x]', box).forEach(inp => inp.oninput = () => {
         const v = inp.value.trim(); if (v === '') delete am[inp.dataset.x]; else am[inp.dataset.x] = num(v);
         const s2 = Object.values(am).reduce((x, y) => x + (+y || 0), 0); const a2 = num(amtEl.value);
@@ -1662,6 +1771,7 @@ function expenseSheet(t, exp) {
     const pv = f.payers = f.payers || {};
     box.innerHTML = `<div class="card" style="padding:4px 12px">${t.members.map(m => `<div class="split-row" style="margin:6px 0"><span>${esc(m.name)}</span><input class="inp" inputmode="decimal" data-pay="${m.id}" placeholder="0" value="${pv[m.id] ?? ''}"></div>`).join('')}</div>
       <div class="isum"><span id="pbHint"></span><span><a href="#" id="pbEq">Equally</a> · <a href="#" id="pbOne">Just one person</a></span></div>`;
+    addRest(box, '[data-pay]', () => num(amtEl.value), () => !payDec());
     $$('[data-pay]', box).forEach(inp => inp.oninput = () => { const v = inp.value.trim(); if (v === '') delete pv[inp.dataset.pay]; else pv[inp.dataset.pay] = num(v); drawPayHint(); });
     $('#pbEq', box).onclick = ev => {
       ev.preventDefault(); const a = num(amtEl.value); if (!(a > 0)) return toast('Enter the total first');
@@ -1823,6 +1933,13 @@ function expenseSheet(t, exp) {
     f.date = $('#ed', el).value || today();
     f.notes = $('#en', el).value.trim();
     if (f.currency === t.home) { f.homeAmount = ''; f.rate = ''; delete f.method; }
+    if (f.method === 'mixed') {
+      const q = cashVal();
+      if (q - f.amount > 0.01) return toast('The cash part is more than the total');
+      if (!(q > 0)) f.method = 'card'; else if (Math.abs(q - f.amount) < 0.005) f.method = 'cash';
+      else f.cashAmount = ZERO_DEC.has(f.currency) ? Math.round(q) : round2(q);
+    }
+    if (f.method !== 'mixed') delete f.cashAmount;
     if (f.homeAmount !== '' && !(f.homeAmount > 0)) return toast('Charged amount should be a number');
     if (f.rate !== '' && !(f.rate > 0)) return toast('Rate should be a number');
     if (multi && severalPay) {
@@ -1847,9 +1964,9 @@ function expenseSheet(t, exp) {
     f.receipts = [...f.receipts.filter(r => !removed.includes(r.id)), ...added.map(r => ({ id: r.id, type: r.type, name: r.name }))];
     await saveExpense(f);
     if (isNew && f.currency !== t.home && t.lastCur !== f.currency) { t.lastCur = f.currency; await saveTrip(t); }
-    if (f.method && t.lastMethod !== f.method && isNew) { t.lastMethod = f.method; await saveTrip(t); }
-    if (f.method === 'card' && fetched && fetched.key === f.currency + '|' + f.date) await storeDayRate(t, f.currency, f.date, fetched.rate);
-    else if (f.method === 'card' && f.currency !== t.home && !(+f.rate > 0)) ensureDayRate(t, f.currency, f.date).then(r => r > 0 && storeDayRate(t, f.currency, f.date, r).then(rerender));
+    if (f.method && f.method !== 'mixed' && t.lastMethod !== f.method && isNew) { t.lastMethod = f.method; await saveTrip(t); }
+    if (f.method !== 'cash' && fetched && fetched.key === f.currency + '|' + f.date) await storeDayRate(t, f.currency, f.date, fetched.rate);
+    else if (f.method && f.method !== 'cash' && f.currency !== t.home && !(+f.rate > 0)) ensureDayRate(t, f.currency, f.date).then(r => r > 0 && storeDayRate(t, f.currency, f.date, r).then(rerender));
     await closeSheetAndWait(); rerender(); toast(isNew ? 'Expense added' : 'Saved');
   };
   if (isNew) setTimeout(() => amtEl.focus(), 300);
@@ -1925,6 +2042,8 @@ function exchangeSheet(t, ex) {
     }).join('');
   };
   $$('#xfrom .chip', el).forEach(b => b.onclick = () => { from = b.dataset.f; draw(); });
+  addRest(el, '[data-xp]', () => cost(), () => !decOf(from));
+  addRest(el, '[data-xg]', () => amt(), () => !dec());
   $$('input', el).forEach(i => i.addEventListener('input', draw));
   $('#xd', el).addEventListener('change', draw);
   $('#xpEq', el).onclick = () => { const c = cost(); if (!(c > 0)) return toast('Enter the amount handed over first'); const unit = decOf(from) ? 0.01 : 1, each = Math.floor(c / ids.length / unit) * unit; let rest = fmtFrom(c - each * ids.length); ids.forEach(id => { const extra = rest >= unit ? unit : 0; rest = fmtFrom(rest - extra); $(`[data-xp="${id}"]`, el).value = fmtFrom(each + extra); }); draw(); };
@@ -2031,7 +2150,7 @@ function exportCSV(t) {
     }
     const sh = shares(e, t), pay = e.kind === 'payment';
     return [e.date, pay ? 'Payment' : 'Expense', pay ? `${memName(t, e.paidBy)} paid ${memName(t, e.to)}` : (e.title || catOf(e.category).name), pay ? '' : catOf(e.category).name,
-      e.amount, e.currency, e.currency === t.home ? 1 : (e.homeAmount !== '' && +e.homeAmount > 0 ? +(e.homeAmount / e.amount).toPrecision(6) : +rateFor(e, t).toPrecision(6)), round2(homeAmt(e, t)), e.currency === t.home ? '' : (e.homeAmount !== '' && +e.homeAmount > 0 ? 'card (charged amount)' : e.method || ''),
+      e.amount, e.currency, e.currency === t.home ? 1 : (e.homeAmount !== '' && +e.homeAmount > 0 ? +(e.homeAmount / e.amount).toPrecision(6) : +rateFor(e, t).toPrecision(6)), round2(homeAmt(e, t)), e.currency === t.home ? '' : (e.homeAmount !== '' && +e.homeAmount > 0 ? 'card (charged amount)' : e.method === 'mixed' ? `cash ${cashPart(e)} + card ${round2(+e.amount - cashPart(e))}` : e.method || ''),
       ...(multi ? [pay || !multiPayers(e) ? memName(t, e.paidBy) : payerIds(e).map(id => `${memName(t, id)} ${e.payers[id]}`).join(' / '), pay ? memName(t, e.to) : Object.keys(sh).map(id => memName(t, id)).join(' / '), ...t.members.map(m => sh[m.id] ? round2(sh[m.id]) : '')] : []),
       (e.receipts || []).length, (e.items || []).map(i => `${i.name} ${i.amount}${(i.ids || []).length ? ' [' + i.ids.map(id => memName(t, id)).join('/') + ']' : ''}`).join('; '), e.notes];
   });
@@ -2520,7 +2639,7 @@ async function tgHandle(u) {
     id: uid(), tripId: t.id, kind: 'expense', title: p.title, amount: p.amount || 0, currency: p.currency, homeAmount: '', rate: '',
     category: p.category, date: isoDate(new Date(m.date * 1000)), paidBy: p.paidBy, split: { mode: 'equal', ids: p.splitIds },
     notes: '', receipts: [], createdAt: Date.now(), via: { chat: m.chat.id, msg: m.message_id, by: m.from.id, name: mem.tgName || mem.name },
-    method: p.method || (p.homeAmount ? 'card' : t.lastMethod || 'card'),
+    method: p.method || (p.homeAmount ? 'card' : t.lastMethod === 'cash' ? 'cash' : 'card'),
     ...(p.homeAmount ? { homeAmount: p.homeAmount } : {}),
   };
   let readNote = '';

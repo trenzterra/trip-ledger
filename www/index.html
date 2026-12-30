@@ -482,13 +482,27 @@ function tripTotals(t) {
   for (const e of ex) { total += homeAmt(e, t); mine += shares(e, t)[me] || 0; }
   return { total, mine, count: ex.length };
 }
+// Who paid an expense, in the home currency. Several payers are kept in e.payers ({id: amount in the expense currency});
+// e.paidBy stays set to the biggest payer so older builds and simple views still work.
+function multiPayers(e) { const p = e.payers; return p && Object.values(p).filter(v => +v > 0).length > 1 ? p : null; }
+function paidShares(e, t) {
+  const a = homeAmt(e, t), p = multiPayers(e);
+  if (!p) return { [e.paidBy]: a };
+  const ent = Object.entries(p).filter(([, v]) => +v > 0), tot = ent.reduce((x, [, v]) => x + +v, 0), out = {};
+  ent.forEach(([id, v]) => out[id] = round2(a * +v / tot));
+  const diff = round2(a - Object.values(out).reduce((x, y) => x + y, 0));
+  if (diff) { const big = ent.sort((x, y) => +y[1] - +x[1])[0][0]; out[big] = round2(out[big] + diff); }
+  return out;
+}
+const payerIds = e => multiPayers(e) ? Object.keys(e.payers).filter(id => +e.payers[id] > 0) : [e.paidBy];
+const payerNames = (e, t) => payerIds(e).map(id => memName(t, id)).join(' & ');
 function balances(t) {
   const bal = {}; t.members.forEach(m => bal[m.id] = 0);
   for (const e of expensesOf(t.id)) {
     const a = homeAmt(e, t);
     if (e.kind === 'payment') { if (e.paidBy in bal) bal[e.paidBy] += a; if (e.to in bal) bal[e.to] -= a; continue; }
     if (e.kind === 'exchange') { for (const [id, v] of Object.entries(exchangeNet(e, t))) if (id in bal) bal[id] += v; continue; }
-    if (e.paidBy in bal) bal[e.paidBy] += a;
+    for (const [id, v] of Object.entries(paidShares(e, t))) if (id in bal) bal[id] += v;
     for (const [id, s] of Object.entries(shares(e, t))) bal[id] -= s;
   }
   return bal;
@@ -785,7 +799,7 @@ function exRow(e, t) {
   const c = catOf(e.category), multi = t.members.length > 1;
   const foreign = e.currency !== t.home;
   const sub = [c.name];
-  if (multi) sub.push(esc(memName(t, e.paidBy)) + ' paid');
+  if (multi) sub.push(esc(payerNames(e, t)) + ' paid');
   if ((e.receipts || []).length) sub.push('📎' + e.receipts.length);
   if ((e.items || []).length) sub.push('🧾' + e.items.length);
   if (foreign && e.method) { const x = e.method === 'cash' ? cashFifo(t, e.currency)[e.id] : null; sub.push(e.method === 'cash' ? (x && x.short ? '💵⚠️' : '💵') : '💳'); }
@@ -845,7 +859,7 @@ function renderSummary(t, body) {
   let people = '';
   if (multi) {
     const paid = {}, owe = {}; t.members.forEach(m => { paid[m.id] = 0; owe[m.id] = 0; });
-    ex.forEach(e => { if (e.paidBy in paid) paid[e.paidBy] += homeAmt(e, t); for (const [id, s] of Object.entries(shares(e, t))) owe[id] += s; });
+    ex.forEach(e => { for (const [id, v] of Object.entries(paidShares(e, t))) if (id in paid) paid[id] += v; for (const [id, s] of Object.entries(shares(e, t))) owe[id] += s; });
     people = `<div class="sec">By person</div><div class="card">${t.members.map(m => `<div class="kv"><b>${esc(m.name)}</b><div style="text-align:right"><div>share ${fmt(owe[m.id], t.home)}</div><small class="muted">paid ${fmt(paid[m.id], t.home)}</small></div></div>`).join('')}</div>`;
   }
   body.innerHTML = `
@@ -932,7 +946,7 @@ function buildSummaryText(t, opts = {}, nameOf = (id) => shareName(t, id)) {
   }
   if (o.people && multi && ex.length) {
     const sh = {}, paid = {}; t.members.forEach(m => { sh[m.id] = 0; paid[m.id] = 0; });
-    ex.forEach(e => { if (e.paidBy in paid) paid[e.paidBy] += homeAmt(e, t); for (const [id, v] of Object.entries(shares(e, t))) sh[id] += v; });
+    ex.forEach(e => { for (const [id, v] of Object.entries(paidShares(e, t))) if (id in paid) paid[id] += v; for (const [id, v] of Object.entries(shares(e, t))) sh[id] += v; });
     L.push('', 'Each person (share · paid):');
     t.members.forEach(m => L.push(`${nameOf(m.id)}: ${both(sh[m.id])} · paid ${fmtX(paid[m.id], t.home)}`));
   }
@@ -1032,7 +1046,7 @@ function tripSheet(trip) {
       <p class="hint">Just you? Leave it as “Me”. Add travel buddies to split costs like Splitwise.</p></div>
     <div class="actions"><button class="btn ghost" id="cancel">Cancel</button><button class="btn" id="save">${isNew ? 'Create trip' : 'Save'}</button></div>`);
   const used = new Set();
-  if (!isNew) expensesOf(f.id).forEach(e => { used.add(e.paidBy); if (e.to) used.add(e.to); shares(e, trip) && Object.keys(shares(e, trip)).forEach(id => used.add(id)); });
+  if (!isNew) expensesOf(f.id).forEach(e => { payerIds(e).forEach(id => used.add(id)); if (e.to) used.add(e.to); shares(e, trip) && Object.keys(shares(e, trip)).forEach(id => used.add(id)); });
   const drawMems = () => {
     $('#mems', el).innerHTML = f.members.map((m, i) => `<div class="mem"><input class="inp" data-m="${i}" value="${esc(m.name)}" placeholder="Name">${i === 0 ? '<span class="muted" style="font-size:12px;width:36px">you</span>' : `<button class="ibtn" data-rm="${i}">✕</button>`}</div>`).join('');
     $$('[data-m]', el).forEach(inp => inp.oninput = () => f.members[+inp.dataset.m].name = inp.value);
@@ -1478,7 +1492,7 @@ function expenseSheet(t, exp) {
     <div class="field"><label>Date</label><input type="date" class="inp" id="ed" value="${f.date}"></div>
     <div class="field"><label>Items <span class="muted" style="font-weight:400">(optional)</span></label><div id="items"></div>
       <button class="btn ghost sm" id="addItem">＋ Add item</button><div id="itSum"></div></div>
-    ${multi ? `<div class="field"><label>Paid by</label><div class="chips" id="pb">${t.members.map(m => `<button class="chip ${f.paidBy === m.id ? 'on' : ''}" data-p="${m.id}">${esc(m.name)}</button>`).join('')}</div></div>
+    ${multi ? `<div class="field"><label>Paid by</label><div id="pb"></div></div>
     <div class="field"><label style="display:flex;justify-content:space-between;align-items:center">Split <span class="seg" id="sm"><button data-s="equal">Equally</button><button data-s="items">By item</button><button data-s="exact">Exact</button></span></label><div id="split"></div></div>` : ''}
     <div class="field"><label>Receipts</label><div class="rcpts" id="rc"></div></div>
     ${f.via ? `<p class="hint" style="margin:-4px 4px 12px">📨 Added by ${esc(f.via.name)} via Telegram</p>` : ''}
@@ -1555,10 +1569,10 @@ function expenseSheet(t, exp) {
   };
   const cur = $('#cur', el);
   const drawCur = () => cur && $$('button', cur).forEach(b => b.classList.toggle('on', b.dataset.c === f.currency));
-  if (cur) $$('button', cur).forEach(b => b.onclick = () => { if (f.currency !== b.dataset.c) f.rate = ''; f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); wantDay(); });
+  if (cur) $$('button', cur).forEach(b => b.onclick = () => { if (f.currency !== b.dataset.c) f.rate = ''; f.currency = b.dataset.c; drawCur(); drawAdv(); drawConvLine(); drawSplit(); wantDay(); if (severalPay) drawPayHint(); });
   $$('#pm button', el).forEach(b => b.onclick = () => { f.method = b.dataset.m; drawAdv(); drawConvLine(); wantDay(); });
   drawCur(); drawAdv(); drawConvLine(); wantDay();
-  amtEl.oninput = () => { drawConvLine(); drawSplit(true); if (typeof drawItemSum === 'function') drawItemSum(); };
+  amtEl.oninput = () => { drawConvLine(); drawSplit(true); if (severalPay) drawPayHint(); if (typeof drawItemSum === 'function') drawItemSum(); };
   $('#ed', el).addEventListener('change', () => { drawConvLine(); wantDay(); });
 
   $$('[data-cat]', el).forEach(b => b.onclick = () => { f.category = b.dataset.cat; $$('[data-cat]', el).forEach(x => x.classList.toggle('on', x === b)); });
@@ -1629,9 +1643,40 @@ function expenseSheet(t, exp) {
     drawItemSum();
   };
   $('#addItem', el).onclick = () => { f.items.push({ id: uid(), name: '', amount: '', ids: [] }); drawItems(); $$('.iname', el).pop().focus(); };
+  // ----- paid by: one person, or several with an amount each
+  let severalPay = !!multiPayers(f);
+  const payDec = () => ZERO_DEC.has(f.currency) ? 0 : 2, payRound = n => payDec() ? round2(n) : Math.round(n);
+  const drawPayHint = () => {
+    const h = $('#pbHint', el); if (!h) return;
+    const a = num(amtEl.value), sum = Object.values(f.payers || {}).reduce((x, y) => x + (+y || 0), 0);
+    h.innerHTML = isFinite(a) && a > 0 ? remainHint(a - sum).replace('left to assign', 'still unpaid') : 'Enter the total first, then who paid how much';
+  };
+  const drawPayers = () => {
+    const box = $('#pb', el); if (!box) return;
+    if (!severalPay) {
+      box.innerHTML = `<div class="chips">${t.members.map(m => `<button class="chip ${f.paidBy === m.id ? 'on' : ''}" data-p="${m.id}">${esc(m.name)}</button>`).join('')}<button class="chip" id="pbMany">＋ Several people</button></div>`;
+      $$('[data-p]', box).forEach(b => b.onclick = () => { f.paidBy = b.dataset.p; delete f.payers; drawPayers(); });
+      $('#pbMany', box).onclick = () => { severalPay = true; f.payers = {}; const a = num(amtEl.value); if (a > 0) f.payers[f.paidBy] = payRound(a); drawPayers(); };
+      return;
+    }
+    const pv = f.payers = f.payers || {};
+    box.innerHTML = `<div class="card" style="padding:4px 12px">${t.members.map(m => `<div class="split-row" style="margin:6px 0"><span>${esc(m.name)}</span><input class="inp" inputmode="decimal" data-pay="${m.id}" placeholder="0" value="${pv[m.id] ?? ''}"></div>`).join('')}</div>
+      <div class="isum"><span id="pbHint"></span><span><a href="#" id="pbEq">Equally</a> · <a href="#" id="pbOne">Just one person</a></span></div>`;
+    $$('[data-pay]', box).forEach(inp => inp.oninput = () => { const v = inp.value.trim(); if (v === '') delete pv[inp.dataset.pay]; else pv[inp.dataset.pay] = num(v); drawPayHint(); });
+    $('#pbEq', box).onclick = ev => {
+      ev.preventDefault(); const a = num(amtEl.value); if (!(a > 0)) return toast('Enter the total first');
+      const ids = Object.keys(pv).filter(id => +pv[id] > 0).length > 1 ? t.members.map(m => m.id).filter(id => +pv[id] > 0) : t.members.map(m => m.id);
+      const unit = payDec() ? 0.01 : 1, each = Math.floor(a / ids.length / unit) * unit; let rest = payRound(a - each * ids.length);
+      Object.keys(pv).forEach(k => delete pv[k]);
+      ids.forEach(id => { const x = rest >= unit ? unit : 0; rest = payRound(rest - x); pv[id] = payRound(each + x); });
+      drawPayers();
+    };
+    $('#pbOne', box).onclick = ev => { ev.preventDefault(); const top = Object.entries(pv).sort((x, y) => +y[1] - +x[1])[0]; if (top) f.paidBy = top[0]; severalPay = false; delete f.payers; drawPayers(); };
+    drawPayHint();
+  };
   const remainHint = left => Math.abs(left) < 0.005 ? '✓ Adds up' : left > 0 ? `${fmt(left, f.currency)} left to assign` : `<span class="neg">${fmt(-left, f.currency)} over the total</span>`;
   if (multi) {
-    $$('[data-p]', el).forEach(b => b.onclick = () => { f.paidBy = b.dataset.p; $$('[data-p]', el).forEach(x => x.classList.toggle('on', x === b)); });
+    drawPayers();
     $$('#sm button', el).forEach(b => b.onclick = () => {
       f.split.mode = b.dataset.s;
       if (f.split.mode === 'equal' && !f.split.ids) f.split.ids = t.members.map(m => m.id);
@@ -1772,7 +1817,7 @@ function expenseSheet(t, exp) {
     if (!(a > 0) && isum > 0) { a = isum; amtEl.value = isum; }
     if (!(a > 0)) { amtEl.focus(); return toast('Enter an amount'); }
     if (isum - a > 0.01) return toast('Items add up to more than the total — fix them or tap “Use as total”');
-    if (items.length) f.items = items; else delete f.items;
+    f.items = items; // empty list is fine; keeping it means a failed save can be retried
     f.amount = round2(a); delete f.review;
     f.title = $('#et', el).value.trim();
     f.date = $('#ed', el).value || today();
@@ -1780,6 +1825,14 @@ function expenseSheet(t, exp) {
     if (f.currency === t.home) { f.homeAmount = ''; f.rate = ''; delete f.method; }
     if (f.homeAmount !== '' && !(f.homeAmount > 0)) return toast('Charged amount should be a number');
     if (f.rate !== '' && !(f.rate > 0)) return toast('Rate should be a number');
+    if (multi && severalPay) {
+      const pv = Object.fromEntries(Object.entries(f.payers || {}).filter(([, v]) => +v > 0).map(([id, v]) => [id, payRound(+v)]));
+      const ps = Object.values(pv).reduce((x, y) => x + y, 0);
+      if (Object.values(f.payers || {}).some(v => !(+v >= 0))) return toast('Check the amounts each person paid');
+      if (Math.abs(ps - f.amount) > (payDec() ? 0.01 : 0.5)) return toast(`Amounts paid add up to ${fmt(ps, f.currency)}, not ${fmt(f.amount, f.currency)}`);
+      const ids = Object.keys(pv);
+      if (ids.length > 1) { f.payers = pv; f.paidBy = ids.sort((x, y) => pv[y] - pv[x])[0]; } else { if (ids[0]) f.paidBy = ids[0]; delete f.payers; }
+    } else delete f.payers;
     if (multi) {
       if (f.split.mode === 'equal') { if (!f.split.ids.length) return toast('Pick who to split with'); delete f.split.amounts; }
       else if (f.split.mode === 'items') { if (!(isum > 0)) return toast('Add item prices to split by item'); f.split = { mode: 'items' }; }
@@ -1979,7 +2032,7 @@ function exportCSV(t) {
     const sh = shares(e, t), pay = e.kind === 'payment';
     return [e.date, pay ? 'Payment' : 'Expense', pay ? `${memName(t, e.paidBy)} paid ${memName(t, e.to)}` : (e.title || catOf(e.category).name), pay ? '' : catOf(e.category).name,
       e.amount, e.currency, e.currency === t.home ? 1 : (e.homeAmount !== '' && +e.homeAmount > 0 ? +(e.homeAmount / e.amount).toPrecision(6) : +rateFor(e, t).toPrecision(6)), round2(homeAmt(e, t)), e.currency === t.home ? '' : (e.homeAmount !== '' && +e.homeAmount > 0 ? 'card (charged amount)' : e.method || ''),
-      ...(multi ? [memName(t, e.paidBy), pay ? memName(t, e.to) : Object.keys(sh).map(id => memName(t, id)).join(' / '), ...t.members.map(m => sh[m.id] ? round2(sh[m.id]) : '')] : []),
+      ...(multi ? [pay || !multiPayers(e) ? memName(t, e.paidBy) : payerIds(e).map(id => `${memName(t, id)} ${e.payers[id]}`).join(' / '), pay ? memName(t, e.to) : Object.keys(sh).map(id => memName(t, id)).join(' / '), ...t.members.map(m => sh[m.id] ? round2(sh[m.id]) : '')] : []),
       (e.receipts || []).length, (e.items || []).map(i => `${i.name} ${i.amount}${(i.ids || []).length ? ' [' + i.ids.map(id => memName(t, id)).join('/') + ']' : ''}`).join('; '), e.notes];
   });
   const csv = '﻿' + [head, ...rows].map(r => r.map(q).join(',')).join('\r\n');
@@ -2167,7 +2220,56 @@ function tgFindMember(t, sender, word) {
   return null;
 }
 // "paid by Ben", "Ben paid", "paid by @ben", "paid by me" -> { id, rest }
+// Several payers: "paid by Alex and Ben", "paid by Alex 3000, Ben 2000", "Alex 3000 & me 2000 paid".
+// Only taken when every name is a trip member, so "paid by Alex, split with Ben" stays a single payer.
+const TG_PAMT = /^[$¥₩€£]?\d[\d,]*(?:\.\d+)?k?$/i, TG_PSEP = /^(?:,|&|\+|and|n)$/i;
+function tgPayAmt(w) { const k = /k$/i.test(w); const v = parseFloat(w.replace(/^[$¥₩€£]/, '').replace(/k$/i, '').replace(/,/g, '')); return isFinite(v) ? (k ? v * 1000 : v) : null; }
+function tgMultiPaid(text, t, sender) {
+  const toks = String(text || '').replace(/([,&+])/g, ' $1 ').split(/\s+/).filter(Boolean);
+  const isMem = w => { const m = tgFindMember(t, sender, w.replace(/[.!?]$/, '')); return m ? m.id : null; };
+  const lower = toks.map(w => w.toLowerCase());
+  const grab = (list, i, step) => { // walk names (+ optional amounts) joined by and/,/&
+    const got = []; let j = i, lastGood = i;
+    while (j >= 0 && j < list.length) {
+      let name = null, amt = null, a0 = j;
+      if (step > 0) { name = isMem(list[j]); if (!name) break; j++; if (j < list.length && TG_PAMT.test(list[j])) { amt = tgPayAmt(list[j]); j++; } }
+      else { if (TG_PAMT.test(list[j])) { amt = tgPayAmt(list[j]); j--; } if (j < 0) break; name = isMem(list[j]); if (!name) break; j--; }
+      got.push([name, amt]); lastGood = j;
+      if (j >= 0 && j < list.length && TG_PSEP.test(list[j])) j += step; else break;
+      void a0;
+    }
+    return { got, end: lastGood };
+  };
+  for (let i = 0; i < toks.length - 1; i++) if (lower[i] === 'paid' && lower[i + 1] === 'by') {
+    const r = grab(toks, i + 2, 1);
+    if (r.got.length > 1 && new Set(r.got.map(x => x[0])).size === r.got.length) return { payers: r.got, rest: [...toks.slice(0, i), ...toks.slice(r.end)].join(' ') };
+  }
+  for (let i = 1; i < toks.length; i++) if (lower[i] === 'paid' && lower[i + 1] !== 'by') {
+    const r = grab(toks, i - 1, -1);
+    if (r.got.length > 1 && new Set(r.got.map(x => x[0])).size === r.got.length) return { payers: r.got.reverse(), rest: [...toks.slice(0, r.end + 1), ...toks.slice(i + 1)].join(' ') };
+  }
+  return null;
+}
+// Turn [[id, amount|null], …] into per-person amounts adding up to the total (unnamed amounts share what's left equally).
+function tgResolvePayers(spec, total, cur) {
+  const dec = ZERO_DEC.has(cur) ? 0 : 2, rnd = n => dec ? round2(n) : Math.round(n), unit = dec ? 0.01 : 1;
+  const given = spec.filter(x => x[1] != null), open = spec.filter(x => x[1] == null);
+  const gsum = given.reduce((a, x) => a + x[1], 0), out = {}; let warn = '';
+  given.forEach(([id, v]) => out[id] = rnd(v));
+  if (open.length) {
+    const left = Math.max(0, total - gsum), each = Math.floor(left / open.length / unit) * unit; let rest = rnd(left - each * open.length);
+    open.forEach(([id]) => { const x = rest >= unit ? unit : 0; rest = rnd(rest - x); out[id] = rnd(each + x); });
+    if (gsum - total > unit) warn = 'the amounts paid add up to more than the total';
+  } else if (Math.abs(gsum - total) > unit / 2 && gsum > 0) {
+    warn = `the amounts paid add up to ${gsum}, not ${total} — I counted them in proportion`;
+    const ids = Object.keys(out); let acc = 0;
+    ids.forEach((id, k) => { out[id] = k === ids.length - 1 ? rnd(total - acc) : rnd(total * out[id] / gsum); acc += out[id]; });
+  }
+  return { payers: out, warn };
+}
 function tgPaidBy(text, t, sender) {
+  const mp = tgMultiPaid(text, t, sender);
+  if (mp) return { id: mp.payers[0][0], unknown: null, rest: mp.rest, payers: mp.payers };
   let id = null, unknown = null;
   let rest = String(text || '').replace(/(^|[\s,;])(?:paid\s+by|payer:?|by)\s+(@?[\p{L}\d_]+(?:\s+[\p{L}]\.)?)/iu, (all, pre, n) => {
     if (/^by$/i.test(all.trim().split(/\s+/)[0]) && !/paid|payer/i.test(all)) { const m0 = tgFindMember(t, sender, n); if (!m0) return all; id = m0.id; return pre + ' '; }
@@ -2231,6 +2333,7 @@ function tgParse(text, t, sender) {
   // who paid: "paid by Ben", "Ben paid"
   const pb = tgPaidBy(s, t, sender);
   if (pb.id) out.paidBy = pb.id;
+  if (pb.payers) out.payerSpec = pb.payers;
   s = ' ' + pb.rest + ' ';
   // who to split with: "for me", "with Alex", "split between Alex and Bella", "except Ben", "@alex @ben" …
   const sc = tgSplitClause(s, t, sender, out.paidBy);
@@ -2276,6 +2379,8 @@ function tgParse(text, t, sender) {
     if (other && !out.badCur) take(other);
     if (other && !out.badCur) out.warn = `I saw amounts in ${out.currency} and ${other.cur} — I recorded ${fmtX(out.amount, out.currency)}. To give the ${t.home} amount you were charged, write it like “3200 JPY (${t.home} 28.50)”.`;
   }
+  // "paid by Alex and Ben 100 ramen": with no other amount, a number after the last payer is the total
+  if (out.amount == null && out.payerSpec) { const ps = out.payerSpec, withAmt = ps.filter(x => x[1] != null); if (withAmt.length === 1 && ps[ps.length - 1][1] != null) { out.amount = ps[ps.length - 1][1]; ps[ps.length - 1][1] = null; } }
   if (out.amount != null) out.amount = ZERO_DEC.has(out.currency) ? Math.round(out.amount) : round2(out.amount);
   let title = s.replace(/[()\[\]=≈~]|\bcharged\b|\bwhich is\b/gi, ' ').replace(/\s+/g, ' ').trim().replace(/^[-–:,./]+|[-–:,./]+$/g, '').trim();
   if (title) title = title[0].toUpperCase() + title.slice(1);
@@ -2292,18 +2397,23 @@ async function tgSplitCmd(t, m, mem, arg, hi) {
   if (!e) e = ex.filter(x => x.via && x.via.by === m.from.id).sort((a, b) => b.createdAt - a.createdAt)[0];
   if (!e) { await tgSay(m.chat.id, `${hi}Nothing to change yet. Reply to an expense message with e.g. /split with Alex`, m.message_id); return 0; }
   const owner = t.members[0];
-  if (!(e.via && e.via.by === m.from.id) && e.paidBy !== mem.id && owner.tg !== m.from.id) {
+  if (!(e.via && e.via.by === m.from.id) && !payerIds(e).includes(mem.id) && owner.tg !== m.from.id) {
     const who = [...new Set([tgN(t, e.paidBy), e.via && e.via.name, tgN(t, owner.id)].filter(Boolean))];
     await tgSay(m.chat.id, `Only ${who.slice(0, -1).join(', ')}${who.length > 1 ? ' or ' : ''}${who[who.length - 1]} can change how “${e.title}” is split.`, m.message_id); return 0;
   }
   const pb = tgPaidBy(arg.trim(), t, mem);
   if (pb.unknown) { await tgSay(m.chat.id, `${hi}I don’t know ${pb.unknown} yet — they need to send /join here first.`, m.message_id); return 0; }
   const payer = pb.id || e.paidBy;
+  const setPayer = () => { // one payer, or several from "/split paid by Alex and Ben"
+    if (pb.payers && e.amount > 0) { const r = tgResolvePayers(pb.payers, e.amount, e.currency); e.payers = r.payers; e.paidBy = Object.keys(r.payers).sort((x, y) => r.payers[y] - r.payers[x])[0]; }
+    else { e.paidBy = pb.id; delete e.payers; }
+  };
+  const payTxt = () => multiPayers(e) ? payerIds(e).map(id => `${tgN(t, id)} ${fmtX(e.payers[id], e.currency)}`).join(' + ') : tgN(t, e.paidBy);
   const a = pb.rest.replace(/^[\s,;]+|[\s,;]+$/g, '').replace(/\s+/g, ' ');
   const sc = a ? tgSplitClause(/^(with|for|between|among|except|excluding|without|but not|split|shared|share)\b/i.test(a) ? a : 'split ' + a, t, mem, payer) : { ids: null, unknown: [] };
   if (pb.id && !sc.ids && !sc.unknown.length) {
-    e.paidBy = pb.id; await saveExpense(e);
-    await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now paid by ${tgN(t, pb.id)}.`, m.message_id); return 1;
+    setPayer(); await saveExpense(e);
+    await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now paid by ${payTxt()}.`, m.message_id); return 1;
   }
   if (sc.unknown.length) { await tgSay(m.chat.id, `${hi}I don’t know ${sc.unknown.join(', ')} yet — they need to send /join here first.`, m.message_id); return 0; }
   if (!sc.ids || !sc.ids.length) {
@@ -2311,10 +2421,10 @@ async function tgSplitCmd(t, m, mem, arg, hi) {
     await tgSay(m.chat.id, `${hi}Who should “${e.title}” be split with? e.g.\n/split with ${exN[0]} — ${tgN(t, e.paidBy)} (who paid) and ${exN[0]}\n/split ${exN.slice(0, 2).join(' ')} — just them\n/split except ${exN[exN.length - 1]}\n/split paid by ${exN[0]} between ${exN.slice(-2).join(' and ')}\n/split everyone\n\nPeople on this trip: ${t.members.map(x => tgN(t, x.id)).join(', ')}`, m.message_id); return 0;
   }
   e.split = { mode: 'equal', ids: sc.ids };
-  if (pb.id) e.paidBy = pb.id;
+  if (pb.id) setPayer();
   await saveExpense(e);
   const n = sc.ids.length, each = homeAmt(e, t) / n;
-  await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now ${pb.id ? `paid by ${tgN(t, pb.id)}, ` : ''}${n === t.members.length ? `split ${n} ways` : n === 1 ? `for ${tgN(t, sc.ids[0])} only` : `split between ${sc.ids.map(id => tgN(t, id)).join(', ')}`} — ${fmtX(each, t.home)} each.`, m.message_id);
+  await tgSay(m.chat.id, `${hi}✓ “${e.title}” (${fmtX(e.amount, e.currency)}) is now ${pb.id ? `paid by ${payTxt()}, ` : ''}${n === t.members.length ? `split ${n} ways` : n === 1 ? `for ${tgN(t, sc.ids[0])} only` : `split between ${sc.ids.map(id => tgN(t, id)).join(', ')}`} — ${fmtX(each, t.home)} each.`, m.message_id);
   return 1;
 }
 function tgHelp(t) {
@@ -2449,6 +2559,11 @@ async function tgHandle(u) {
   }
   if (!(e.amount > 0)) { e.amount = 0; e.review = true; }
   if (!e.title) e.title = media ? 'Receipt' : catOf(e.category).name;
+  if (p.payerSpec && e.amount > 0) {
+    const r = tgResolvePayers(p.payerSpec, e.amount, e.currency); e.payers = r.payers;
+    e.paidBy = Object.keys(r.payers).sort((a, b) => r.payers[b] - r.payers[a])[0];
+    if (r.warn) p.warn = (p.warn ? p.warn + ' · ' : '') + r.warn[0].toUpperCase() + r.warn.slice(1) + '.';
+  }
   await saveExpense(e);
   if ((p.explicitCur || e.currency !== p.currency) && e.currency !== t.home && t.lastCur !== e.currency) { t.lastCur = e.currency; await saveTrip(t); }
   if (e.currency === t.home) { delete e.method; await saveExpense(e); }
@@ -2457,7 +2572,7 @@ async function tgHandle(u) {
   const splitTxt = n === t.members.length ? (n > 1 ? `split ${n} ways` : '') : n === 1 ? `for ${tgN(t, e.split.ids[0])}` : `split between ${e.split.ids.map(id => tgN(t, id)).join(', ')}`;
   const msg = e.review
     ? `${hi}📎 Saved “${e.title}”${readNote} but I couldn’t find the amount. Reply with /undo and resend it with the amount, e.g. “/add 3200 ${e.title.toLowerCase()}”, or it’ll be fixed in the app.`
-    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${e.currency !== t.home && +e.homeAmount > 0 ? `${fmtX(e.amount, e.currency)} = ${fmtX(+e.homeAmount, t.home)} charged (1 ${e.currency} = ${+(e.homeAmount / e.amount).toPrecision(4)} ${t.home})` : moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${tgN(t, e.paidBy)}${e.method ? (e.method === 'cash' ? ' (💵 cash)' : ' (💳 card)') : ''}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
+    : `${hi}✓ ${catOf(e.category).icon} ${e.title} — ${e.currency !== t.home && +e.homeAmount > 0 ? `${fmtX(e.amount, e.currency)} = ${fmtX(+e.homeAmount, t.home)} charged (1 ${e.currency} = ${+(e.homeAmount / e.amount).toPrecision(4)} ${t.home})` : moneyBoth(e.amount, e.currency, t, homeAmt(e, t))}${readNote}${(e.items || []).length ? ` · ${e.items.length} item${e.items.length === 1 ? '' : 's'}` : ''}\nPaid by ${multiPayers(e) ? payerIds(e).map(id => `${tgN(t, id)} ${fmtX(e.payers[id], e.currency)}`).join(' + ') : tgN(t, e.paidBy)}${e.method ? (e.method === 'cash' ? ' (💵 cash)' : ' (💳 card)') : ''}${splitTxt ? ', ' + splitTxt : ''} · ${fmtDay(e.date)}${p.warn ? '\n⚠️ ' + p.warn : ''}\n${t.members.length > 1 ? 'Reply /split … to change who shares it · ' : ''}/undo to remove`;
   const sent = await tgSay(m.chat.id, msg, m.message_id);
   if (sent && sent.message_id) { e.via.botMsg = sent.message_id; await saveExpense(e); }
   return 1;

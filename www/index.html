@@ -852,6 +852,7 @@ function renderTrip(t) {
     ...(multi ? [{ icon: '🤝', label: 'Record a payment', run: () => paymentSheet(t) }] : []),
     ...(multi && tripCurs(t).length ? [{ icon: '💱', label: 'Record a cash exchange', run: () => exchangeSheet(t) }] : []),
     { icon: '📤', label: 'Share summary', run: () => summarySheet(t) },
+    { icon: '🖨️', label: 'Export PDF report', run: () => exportPDF(t) },
     { icon: '📄', label: 'Export CSV', run: () => exportCSV(t) },
     { icon: '💾', label: 'Export trip (backup file)', run: () => exportTrip(t) },
     { icon: '🗑️', label: 'Delete trip', danger: true, run: async () => {
@@ -2136,6 +2137,235 @@ async function shareBlob(blob, name) {
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
 }
 const safeName = s => s.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_') || 'trip';
+/* ---------- PDF report ---------- */
+// Pages are laid out in HTML (so any script, e.g. Japanese receipt names, and emoji print exactly as in the app),
+// turned into images with html2canvas (bundled in vendor/, loaded only when needed) and written into a small PDF.
+let h2cLoad = null;
+const loadH2C = () => h2cLoad = h2cLoad || new Promise((res, rej) => {
+  if (window.html2canvas) return res(window.html2canvas);
+  const s = document.createElement('script'); s.src = 'vendor/html2canvas-pro.min.js';
+  s.onload = () => res(window.html2canvas); s.onerror = () => { h2cLoad = null; rej(new Error('PDF renderer failed to load')); };
+  document.head.appendChild(s);
+});
+// Minimal PDF writer: one full-page JPEG per page (A4 portrait unless the image is landscape).
+function buildPdf(pages, title) {
+  const enc = new TextEncoder(), parts = [], offs = []; let len = 0;
+  const add = x => { const b = typeof x === 'string' ? enc.encode(x) : x; parts.push(b); len += b.length; };
+  const obj = (n, body) => { offs[n] = len; add(`${n} 0 obj\n`); body(); add('\nendobj\n'); };
+  add('%PDF-1.4\n'); add(new Uint8Array([37, 226, 227, 207, 211, 10]));
+  const n = pages.length, kids = pages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+  const pdfStr = s => '(' + String(s).replace(/[\\()]/g, '\\$&').replace(/[^\x20-\x7e]/g, '?') + ')';
+  obj(1, () => add('<< /Type /Catalog /Pages 2 0 R >>'));
+  obj(2, () => add(`<< /Type /Pages /Kids [${kids}] /Count ${n} >>`));
+  pages.forEach((p, i) => {
+    const o = 3 + i * 3, land = p.w > p.h * 1.05, W = land ? 841.89 : 595.28, H = land ? 595.28 : 841.89;
+    const sc = Math.min(W / p.w, H / p.h), dw = p.w * sc, dh = p.h * sc, dx = (W - dw) / 2, dy = (H - dh) / 2;
+    const cs = `q ${dw.toFixed(2)} 0 0 ${dh.toFixed(2)} ${dx.toFixed(2)} ${dy.toFixed(2)} cm /Im0 Do Q`;
+    obj(o, () => add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${W} ${H}] /Resources << /XObject << /Im0 ${o + 2} 0 R >> >> /Contents ${o + 1} 0 R >>`));
+    obj(o + 1, () => add(`<< /Length ${cs.length} >>\nstream\n${cs}\nendstream`));
+    obj(o + 2, () => { add(`<< /Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpg.length} >>\nstream\n`); add(p.jpg); add('\nendstream'); });
+  });
+  const info = 3 + n * 3;
+  obj(info, () => add(`<< /Title ${pdfStr(title)} /Producer (Trip Ledger) >>`));
+  const xref = len;
+  add(`xref\n0 ${info + 1}\n0000000000 65535 f \n` + offs.slice(1).map(o => String(o).padStart(10, '0') + ' 00000 n \n').join(''));
+  add(`trailer\n<< /Size ${info + 1} /Root 1 0 R /Info ${info} 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(parts, { type: 'application/pdf' });
+}
+const canvasJpeg = (c, q = 0.88) => new Promise(res => c.toBlob(b => b.arrayBuffer().then(a => res({ w: c.width, h: c.height, jpg: new Uint8Array(a) })), 'image/jpeg', q));
+
+const PDF_CSS = `
+.pg{width:794px;height:1123px;background:#fff;color:#1c2321;font:12px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans","Noto Sans CJK JP",sans-serif;box-sizing:border-box;padding:44px 46px 0;position:relative;overflow:hidden}
+.pg *{box-sizing:border-box}
+.pg .bd{height:1010px;overflow:hidden}
+.pg .ft{position:absolute;left:46px;right:46px;bottom:26px;display:flex;justify-content:space-between;font-size:10px;color:#8a9592;border-top:1px solid #e4e9e7;padding-top:8px}
+.pg h1{font-size:26px;margin:0 0 4px;letter-spacing:-.3px}
+.pg .meta{color:#5d6b67;font-size:12.5px}
+.pg h2{font-size:14px;margin:22px 0 8px;padding-bottom:5px;border-bottom:2px solid #0f766e;color:#0f766e;text-transform:uppercase;letter-spacing:.5px}
+.pg .tiles{display:flex;gap:10px;margin-top:18px}
+.pg .tile{flex:1;background:#f2f6f5;border-radius:10px;padding:10px 12px}
+.pg .tile small{display:block;color:#5d6b67;font-size:10.5px;text-transform:uppercase;letter-spacing:.4px}
+.pg .tile b{font-size:18px}
+.pg table{width:100%;border-collapse:collapse}
+.pg td,.pg th{padding:5px 6px;vertical-align:top;text-align:left}
+.pg th{font-size:10px;color:#5d6b67;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #cfd8d5}
+.pg .r{text-align:right;white-space:nowrap}
+.pg tr.prow td{border-bottom:1px solid #edf1ef}
+.pg .pm{color:#7a8784}.pg .sm{font-size:10.5px}
+.pg .pneg{color:#b91c1c}.pg .ppos{color:#15803d}
+.pg table.xt{table-layout:fixed}
+.pg .pday td{padding:10px 0 4px}
+.pg .pday div{display:flex;justify-content:space-between;background:#f2f6f5;border-radius:6px;padding:6px 6px;font-weight:700}
+.pg .pbar{height:7px;border-radius:4px;background:#e4e9e7;overflow:hidden;margin-top:3px}
+.pg .pbar i{display:block;height:100%}
+.pg .pset{font-size:14px;padding:6px 0;border-bottom:1px solid #edf1ef}
+.pg .tag{display:inline-block;font-size:9.5px;padding:1px 6px;border-radius:9px;background:#e4e9e7;color:#3b4744;margin-left:4px;vertical-align:1px}
+.pg .rcp{height:100%;display:flex;flex-direction:column}
+.pg .rcp .im{flex:1;display:flex;align-items:center;justify-content:center;min-height:0}
+.pg .rcp img{max-width:100%;max-height:100%;object-fit:contain}
+`;
+
+// Build the report as a list of blocks; each block is kept whole on a page. Table rows repeat their header on new pages.
+function pdfBlocks(t, opts) {
+  const H = t.home, multi = t.members.length > 1, foreign = tripCurs(t).length > 0;
+  const all = expensesOf(t.id).slice().sort(byWhen), spend = all.filter(isSpend);
+  const blocks = [], tbl = (head, cols) => `<table>${cols}<thead><tr>${head}</tr></thead>`;
+  const total = spend.reduce((a, e) => a + homeAmt(e, t), 0);
+  const days = t.start && t.end ? Math.round((parseD(t.end) - parseD(t.start)) / 864e5) + 1 : new Set(spend.map(e => e.date)).size;
+  const dates = t.start ? `${fmtDay(t.start)}${t.end ? ' – ' + fmtDay(t.end) : ''} ${(t.end || t.start).slice(0, 4)}` : '';
+  blocks.push({ html: `<h1>${esc(t.emoji || '🧳')} ${esc(t.name)}</h1>
+    <div class="meta">${[dates, multi ? t.members.map(m => esc(m.name)).join(', ') : '', `Home currency ${H}${foreign ? ' · ' + tripCurs(t).map(c => c.code).join(', ') : ''}`].filter(Boolean).join(' · ')}</div>
+    <div class="tiles"><div class="tile"><small>Total spent</small><b>${fmt(total, H)}</b></div>
+      ${multi ? `<div class="tile"><small>Per person (avg)</small><b>${fmt(total / t.members.length, H)}</b></div>` : ''}
+      ${days > 0 ? `<div class="tile"><small>Per day</small><b>${fmt(total / days, H)}</b></div>` : ''}
+      <div class="tile"><small>Expenses</small><b>${spend.length}</b></div></div>` });
+  // balances
+  if (multi) {
+    const bal = balances(t), st = settlements(bal), paid = {}, share = {};
+    t.members.forEach(m => { paid[m.id] = 0; share[m.id] = 0; });
+    spend.forEach(e => { for (const [id, v] of Object.entries(paidShares(e, t))) if (id in paid) paid[id] += v; for (const [id, v] of Object.entries(shares(e, t))) if (id in share) share[id] += v; });
+    blocks.push({ html: `<h2>Who owes whom</h2>${st.length ? st.map(s => `<div class="pset"><b>${esc(memName(t, s.from))}</b> pays <b>${esc(memName(t, s.to))}</b> <b style="float:right">${fmt(s.amt, H)}</b></div>`).join('') : '<div class="pset">✓ Everyone is settled up</div>'}` });
+    blocks.push({ html: `<table style="margin-top:12px"><thead><tr><th>Person</th><th class="r">Paid</th><th class="r">Their share</th><th class="r">Balance</th></tr></thead>${t.members.map(m => {
+      const b = round2(bal[m.id]); return `<tr class="prow"><td>${esc(m.name)}</td><td class="r">${fmt(paid[m.id], H)}</td><td class="r">${fmt(share[m.id], H)}</td><td class="r ${b < 0 ? 'pneg' : b > 0 ? 'ppos' : 'pm'}">${b > 0 ? 'is owed ' : b < 0 ? 'owes ' : ''}${fmt(Math.abs(b), H)}</td></tr>`; }).join('')}</table>
+      <div class="sm pm" style="margin-top:4px">Balance includes payments already made and any uneven cash exchanges.</div>` });
+  }
+  // categories
+  const byCat = {}; spend.forEach(e => byCat[e.category] = (byCat[e.category] || 0) + homeAmt(e, t));
+  const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  if (cats.length) blocks.push({ html: `<h2>By category</h2><table>${cats.map(([id, v]) => { const c = catOf(id), pc = total ? v / total * 100 : 0;
+    return `<tr><td style="width:34%">${c.icon} ${esc(c.name)}</td><td><div class="pbar"><i style="width:${pc.toFixed(1)}%;background:${c.color || '#0f766e'}"></i></div></td><td class="r" style="width:16%">${fmt(v, H)}</td><td class="r pm" style="width:9%">${pc.toFixed(0)}%</td></tr>`; }).join('')}</table>` });
+  // currencies
+  if (foreign) {
+    const byCur = {}; spend.forEach(e => { const c = byCur[e.currency] = byCur[e.currency] || { amt: 0, home: 0, n: 0 }; c.amt += +e.amount || 0; c.home += homeAmt(e, t); c.n++; });
+    blocks.push({ html: `<h2>By currency</h2><table><thead><tr><th>Currency</th><th class="r">Spent</th><th class="r">In ${H}</th><th class="r">Average rate</th></tr></thead>${Object.entries(byCur).map(([c, v]) =>
+      `<tr class="prow"><td>${c}${c === H ? ' (home)' : ''} <span class="pm sm">· ${v.n} expense${v.n === 1 ? '' : 's'}</span></td><td class="r">${fmt(v.amt, c)}</td><td class="r">${fmt(v.home, H)}</td><td class="r pm">${c === H ? '' : `1 ${c} = ${+(v.home / v.amt).toPrecision(4)} ${H}`}</td></tr>`).join('')}</table>` });
+    const L = cashLedger(t), cc = Object.entries(L.cur);
+    if (cc.length) blocks.push({ html: `<h2>Cash</h2><table><thead><tr><th>Currency</th><th class="r">Received</th><th class="r">Spent in cash</th><th class="r">Exchanged onward</th><th class="r">Left</th></tr></thead>${cc.map(([c, v]) =>
+      `<tr class="prow"><td>${c}</td><td class="r">${fmt(v.bought, c)}</td><td class="r">${fmt(v.spent, c)}</td><td class="r">${v.out ? fmt(v.out, c) : '–'}</td><td class="r"><b>${fmt(v.left, c)}</b></td></tr>`).join('')}</table>` });
+  }
+  // per person spending (share by category isn't needed; keep it short)
+  // expenses
+  if (all.length) {
+    const head = `<tr><th>Expense</th>${multi ? '<th>Paid by</th><th>Split</th>' : ''}<th class="r">Amount</th><th class="r">${H}</th></tr>`;
+    const cols = `<colgroup><col style="width:${multi ? 42 : 72}%">${multi ? '<col style="width:14%"><col style="width:16%">' : ''}<col style="width:15%"><col style="width:13%"></colgroup>`;
+    blocks.push({ html: `<h2>Expenses</h2>`, keepNext: true });
+    const ncols = multi ? 5 : 3, byDay = {};
+    all.forEach(e => (byDay[e.date] = byDay[e.date] || []).push(e));
+    for (const [d, list] of Object.entries(byDay)) {
+      const dayTot = list.filter(isSpend).reduce((a, e) => a + homeAmt(e, t), 0);
+      blocks.push({ row: true, head, cols, keepNext: true, html: `<tr class="pday"><td colspan="${ncols}"><div><span>${fmtDay(d)} ${d.slice(0, 4)}</span><span>${dayTot ? fmt(dayTot, H) : ''}</span></div></td></tr>` });
+      for (const e of list) {
+        const c = catOf(e.category), home = homeAmt(e, t);
+        let desc, payer = '', split = '', amt = '';
+        if (e.kind === 'payment') {
+          desc = `🤝 ${esc(memName(t, e.paidBy))} paid ${esc(memName(t, e.to))} <span class="tag">payment</span>`;
+          amt = e.currency !== H ? fmt(e.amount, e.currency) : '';
+        } else if (e.kind === 'exchange') {
+          const fc = xFrom(e, t);
+          desc = `💱 Cash exchange ${fc} → ${e.currency} <span class="tag">not spending</span><div class="sm pm">${fc === H ? '' : fmt(xFromAmt(e, t), fc) + ' handed over · '}${t.members.filter(m => +(e.got || {})[m.id]).map(m => `${esc(m.name)} took ${fmt(e.got[m.id], e.currency)}`).join(', ')}</div>`;
+          amt = fmt(e.amount, e.currency);
+        } else {
+          const sh = shares(e, t), ids = Object.keys(sh).filter(id => sh[id] > 0.004);
+          const items = (e.items || []).filter(i => i.name || +i.amount);
+          const meth = e.currency !== H && e.method ? (e.method === 'cash' ? ' 💵' : e.method === 'mixed' ? ' 💵💳' : ' 💳') : '';
+          desc = `${c.icon} <b>${esc(e.title || c.name)}</b> <span class="pm sm">${esc(c.name)}</span>${e.review ? ' <span class="tag">to review</span>' : ''}${(e.receipts || []).length ? ' <span class="tag">🧾 receipt</span>' : ''}
+            ${items.length ? `<div class="sm pm">${items.map(i => `${esc(i.name || 'Item')} ${fmt(+i.amount || 0, e.currency)}${(i.ids || []).length && multi ? ' (' + i.ids.map(id => esc(memName(t, id))).join(', ') + ')' : ''}`).join(' · ')}</div>` : ''}
+            ${e.notes ? `<div class="sm pm">${esc(e.notes)}</div>` : ''}`;
+          if (multi) {
+            payer = multiPayers(e) ? payerIds(e).map(id => `${esc(memName(t, id))} <span class="pm sm">${fmt(e.payers[id], e.currency)}</span>`).join('<br>') : esc(memName(t, e.paidBy));
+            split = ids.length === t.members.length && e.split?.mode !== 'exact' && e.split?.mode !== 'items' ? 'Everyone' : ids.map(id => `${esc(memName(t, id))}${e.split?.mode && e.split.mode !== 'equal' ? ` <span class="pm sm">${fmt(sh[id], H)}</span>` : ''}`).join('<br>');
+            if (e.split?.mode === 'items') split += '<div class="sm pm">by item</div>';
+          }
+          amt = e.currency !== H ? fmt(e.amount, e.currency) + meth : '';
+        }
+        blocks.push({ row: true, head, cols, html: `<tr class="prow"><td>${desc}</td>${multi ? `<td>${payer}</td><td>${split}</td>` : ''}<td class="r">${amt}</td><td class="r">${e.kind === 'exchange' ? `<span class="pm">${fmt(home, H)}</span>` : e.kind === 'payment' ? `<span class="pm">${fmt(home, H)}</span>` : `<b>${fmt(home, H)}</b>`}</td></tr>` });
+      }
+    }
+    blocks.push({ row: true, head, cols, html: `<tr><td colspan="${ncols - 1}" style="padding-top:10px"><b>Total spent</b></td><td class="r" style="padding-top:10px"><b>${fmt(total, H)}</b></td></tr>` });
+  }
+  return blocks;
+}
+
+async function exportPDF(t) {
+  const recCount = expensesOf(t.id).reduce((a, e) => a + (e.receipts || []).length, 0);
+  let withReceipts = false;
+  if (recCount) {
+    const v = await choose('Export PDF', `Make a PDF report of “${t.name}”: summary, who owes whom and every expense.`, [
+      { label: 'Report only', value: 'r' }, { label: `Report + ${recCount} receipt photo${recCount === 1 ? '' : 's'}`, value: 'rr', ghost: true }]);
+    if (!v) return; withReceipts = v === 'rr';
+  }
+  let host;
+  try {
+    toast('Making PDF…');
+    const h2c = await loadH2C();
+    host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;z-index:-1';
+    host.innerHTML = `<style>${PDF_CSS}</style>`;
+    document.body.appendChild(host);
+    // lay blocks out onto pages
+    const pages = [];
+    let pg, bd, tb = null;
+    const newPage = () => { pg = document.createElement('div'); pg.className = 'pg'; pg.innerHTML = '<div class="bd"></div><div class="ft"></div>'; host.appendChild(pg); bd = pg.firstChild; pages.push(pg); tb = null; };
+    const fits = () => bd.scrollHeight <= bd.clientHeight + 1;
+    newPage();
+    const blocks = pdfBlocks(t, {});
+    const place = (b) => {
+      let node;
+      if (b.row) {
+        if (!tb || tb.dataset.head !== b.head) { const w = document.createElement('div'); w.innerHTML = `<table class="xt">${b.cols}<thead>${b.head}</thead><tbody></tbody></table>`; tb = w.firstChild; tb.dataset.head = b.head; bd.appendChild(tb); tb._fresh = true; }
+        const tmp = document.createElement('tbody'); tmp.innerHTML = b.html; node = tmp.firstElementChild; tb.tBodies[0].appendChild(node);
+      } else { tb = null; node = document.createElement('div'); node.innerHTML = b.html; bd.appendChild(node); }
+      return node;
+    };
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      let node = place(b), extra = null;
+      if (b.keepNext && blocks[i + 1]) extra = place(blocks[i + 1]); // don't leave a heading alone at the bottom
+      if (!fits()) {
+        if (extra) extra.remove(); node.remove();
+        if (tb && !tb.tBodies[0].rows.length) tb.remove();
+        newPage(); node = place(b); if (extra) { place(blocks[i + 1]); i++; }
+      } else if (extra) i++;
+    }
+    pages.forEach((p, i) => { p.querySelector('.ft').innerHTML = `<span>Trip Ledger · ${esc(t.name)}</span><span>Made ${fmtDay(today())} ${today().slice(0, 4)} · Page ${i + 1} of ${pages.length + (withReceipts ? recCount : 0)}</span>`; });
+    const out = [];
+    for (let i = 0; i < pages.length; i++) {
+      toast(`Making PDF… page ${i + 1} of ${pages.length}`);
+      const c = await h2c(pages[i], { scale: 2, backgroundColor: '#ffffff', logging: false, width: 794, height: 1123, windowWidth: 794 });
+      out.push(await canvasJpeg(c));
+    }
+    if (withReceipts) {
+      const list = expensesOf(t.id).slice().sort(byWhen).flatMap(e => (e.receipts || []).map(r => ({ e, r })));
+      let k = 0;
+      for (const { e, r } of list) {
+        k++; toast(`Adding receipts… ${k} of ${list.length}`);
+        const rec = await db.get('receipts', r.id); if (!rec || !rec.blob) continue;
+        const url = URL.createObjectURL(rec.blob);
+        try {
+          const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+          // page with a caption above the photo, drawn straight on a canvas
+          const W = 1588, Hh = 2246, cv = document.createElement('canvas'); cv.width = W; cv.height = Hh;
+          const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, W, Hh);
+          g.fillStyle = '#1c2321'; g.font = '600 38px system-ui, -apple-system, Roboto, "Noto Sans CJK JP", sans-serif';
+          g.fillText(`🧾 ${e.title || catOf(e.category).name} · ${fmt(e.amount, e.currency)}`, 92, 120, W - 184);
+          g.fillStyle = '#7a8784'; g.font = '28px system-ui, -apple-system, Roboto, sans-serif';
+          g.fillText(`${fmtDay(e.date)} ${e.date.slice(0, 4)}${t.members.length > 1 ? ' · paid by ' + payerNames(e, t) : ''} · receipt ${k} of ${list.length}`, 92, 170, W - 184);
+          const bx = 92, by = 220, bw = W - 184, bh = Hh - by - 92, s = Math.min(bw / img.naturalWidth, bh / img.naturalHeight);
+          const dw = img.naturalWidth * s, dh = img.naturalHeight * s;
+          g.drawImage(img, bx + (bw - dw) / 2, by, dw, dh);
+          out.push(await canvasJpeg(cv, 0.85));
+        } catch { /* unreadable image: skip */ } finally { URL.revokeObjectURL(url); }
+      }
+    }
+    const blob = buildPdf(out, `${t.name} - Trip Ledger`);
+    host.remove(); host = null;
+    await shareBlob(blob, safeName(t.name) + '.pdf');
+    if (!isNative) toast('PDF saved');
+  } catch (err) {
+    toast('Couldn’t make the PDF: ' + (err.message || err));
+  } finally { if (host) host.remove(); }
+}
+
 function exportCSV(t) {
   const q = v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
   const multi = t.members.length > 1;

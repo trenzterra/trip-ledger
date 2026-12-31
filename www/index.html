@@ -539,6 +539,21 @@ function balances(t) {
   }
   return bal;
 }
+// Where each balance comes from: paid − share (expenses) + cash exchanges + payments = balance.
+function balanceParts(t) {
+  const z = () => Object.fromEntries(t.members.map(m => [m.id, 0]));
+  const paid = z(), share = z(), exch = z(), pay = z(), bal = balances(t);
+  for (const e of expensesOf(t.id)) {
+    if (e.kind === 'payment') { const a = homeAmt(e, t); if (e.paidBy in pay) pay[e.paidBy] += a; if (e.to in pay) pay[e.to] -= a; continue; }
+    if (e.kind === 'exchange') { for (const [id, v] of Object.entries(exchangeNet(e, t))) if (id in exch) exch[id] += v; continue; }
+    if (!isSpend(e)) continue;
+    for (const [id, v] of Object.entries(paidShares(e, t))) if (id in paid) paid[id] += v;
+    for (const [id, v] of Object.entries(shares(e, t))) if (id in share) share[id] += v;
+  }
+  const r = o => { for (const k in o) o[k] = round2(o[k]); return o; };
+  return { paid: r(paid), share: r(share), exch: r(exch), pay: r(pay), bal: r({ ...bal }),
+    hasExch: Object.values(exch).some(v => Math.abs(v) >= 0.01), hasPay: Object.values(pay).some(v => Math.abs(v) >= 0.01) };
+}
 function settlements(bal) {
   const deb = [], cred = [];
   for (const [id, v] of Object.entries(bal)) { if (v < -0.005) deb.push({ id, v: -v }); else if (v > 0.005) cred.push({ id, v }); }
@@ -982,12 +997,16 @@ function cashSection(t) {
 }
 function renderBalances(t, body) {
   const bal = balances(t), st = settlements(bal);
+  const P = balanceParts(t), bp = t.members.length > 1;
+  const sgn = v => (v < 0 ? '− ' : '+ ') + fmt(Math.abs(v), t.home);
+  const nw = x => `<span style="white-space:nowrap">${x}</span>`;
+  const bpLine = id => [nw(`paid ${fmt(P.paid[id], t.home)}`), nw(`− share ${fmt(P.share[id], t.home)}`), P.hasExch && Math.abs(P.exch[id]) >= 0.01 ? nw(`${sgn(P.exch[id])} cash exch.`) : '', P.hasPay && Math.abs(P.pay[id]) >= 0.01 ? nw(`${sgn(P.pay[id])} payments`) : ''].filter(Boolean).join(' ');
   const sc = secondCur(t, (S.settings.sumOpts || {}).second), scRate = sc ? cashRate(t, sc) : 0;
   const alt = h => sc && scRate > 0 ? `<small class="muted" style="display:block;font-weight:400">${fmt(ZERO_DEC.has(sc) ? Math.round(h / scRate) : h / scRate, sc)}</small>` : '';
   body.innerHTML = `
     <button class="btn ghost" id="shareBal" style="width:100%;margin-bottom:4px">📤 Share who pays whom${t.tgChat ? ' · post to group' : ''}</button>
     <div class="sec">Net balances</div>
-    <div class="card">${t.members.map(m => { const v = bal[m.id]; return `<div class="kv" style="align-items:center"><b>${esc(m.name)}</b><b style="text-align:right" class="${v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'muted'}">${Math.abs(v) < 0.005 ? 'settled' : (v > 0 ? 'gets back ' : 'owes ') + fmt(Math.abs(v), t.home) + alt(Math.abs(v))}</b></div>`; }).join('')}</div>
+    <div class="card">${t.members.map(m => { const v = bal[m.id]; return `<div class="kv" style="align-items:center"><span><b>${esc(m.name)}</b>${bp ? `<small class="muted" style="display:block;font-weight:400;font-size:11.5px">${bpLine(m.id)}</small>` : ''}</span><b style="text-align:right" class="${v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'muted'}">${Math.abs(v) < 0.005 ? 'settled' : (v > 0 ? 'gets back ' : 'owes ') + fmt(Math.abs(v), t.home) + alt(Math.abs(v))}</b></div>`; }).join('')}</div>
     <div class="sec">Suggested settle-up</div>
     ${st.length ? `<div class="card">${st.map((s, i) => `<div class="settle"><div class="mid"><b>${esc(memName(t, s.from))}</b> pays <b>${esc(memName(t, s.to))}</b><br><span class="muted">${fmt(s.amt, t.home)}${sc && scRate > 0 ? ' · ' + fmt(ZERO_DEC.has(sc) ? Math.round(s.amt / scRate) : s.amt / scRate, sc) : ''}</span></div><button class="btn sm" data-i="${i}">Record</button></div>`).join('')}</div>`
       : `<div class="card muted" style="padding:16px;text-align:center">🎉 All settled up</div>`}
@@ -2221,13 +2240,14 @@ function pdfBlocks(t, opts) {
       <div class="tile"><small>Expenses</small><b>${spend.length}</b></div></div>` });
   // balances
   if (multi) {
-    const bal = balances(t), st = settlements(bal), paid = {}, share = {};
-    t.members.forEach(m => { paid[m.id] = 0; share[m.id] = 0; });
-    spend.forEach(e => { for (const [id, v] of Object.entries(paidShares(e, t))) if (id in paid) paid[id] += v; for (const [id, v] of Object.entries(shares(e, t))) if (id in share) share[id] += v; });
+    const P = balanceParts(t), bal = P.bal, st = settlements(balances(t)), paid = P.paid, share = P.share;
+    const sg = v => Math.abs(v) < 0.005 ? '<span class="pm">–</span>' : (v > 0 ? '+' : '−') + fmt(Math.abs(v), H);
+    const tot = k => fmt(t.members.reduce((a, m) => a + P[k][m.id], 0), H);
     blocks.push({ html: `<h2>Who owes whom</h2>${st.length ? st.map(s => `<div class="pset"><b>${esc(memName(t, s.from))}</b> pays <b>${esc(memName(t, s.to))}</b> <b style="float:right">${fmt(s.amt, H)}</b></div>`).join('') : '<div class="pset">✓ Everyone is settled up</div>'}` });
-    blocks.push({ html: `<table style="margin-top:12px"><thead><tr><th>Person</th><th class="r">Paid</th><th class="r">Their share</th><th class="r">Balance</th></tr></thead>${t.members.map(m => {
-      const b = round2(bal[m.id]); return `<tr class="prow"><td>${esc(m.name)}</td><td class="r">${fmt(paid[m.id], H)}</td><td class="r">${fmt(share[m.id], H)}</td><td class="r ${b < 0 ? 'pneg' : b > 0 ? 'ppos' : 'pm'}">${b > 0 ? 'is owed ' : b < 0 ? 'owes ' : ''}${fmt(Math.abs(b), H)}</td></tr>`; }).join('')}</table>
-      <div class="sm pm" style="margin-top:4px">Balance includes payments already made and any uneven cash exchanges.</div>` });
+    blocks.push({ html: `<table style="margin-top:12px"><thead><tr><th>Person</th><th class="r">Paid</th><th class="r">− Their share</th>${P.hasExch ? '<th class="r">± Cash exchanges</th>' : ''}${P.hasPay ? '<th class="r">± Payments</th>' : ''}<th class="r">= Balance</th></tr></thead>${t.members.map(m => {
+      const b = bal[m.id]; return `<tr class="prow"><td>${esc(m.name)}</td><td class="r">${fmt(paid[m.id], H)}</td><td class="r">${fmt(share[m.id], H)}</td>${P.hasExch ? `<td class="r">${sg(P.exch[m.id])}</td>` : ''}${P.hasPay ? `<td class="r">${sg(P.pay[m.id])}</td>` : ''}<td class="r ${b < 0 ? 'pneg' : b > 0 ? 'ppos' : 'pm'}">${b > 0 ? 'is owed ' : b < 0 ? 'owes ' : ''}${fmt(Math.abs(b), H)}</td></tr>`; }).join('')}
+      <tr><td class="pm sm">Total</td><td class="r pm sm">${tot('paid')}</td><td class="r pm sm">${tot('share')}</td>${P.hasExch ? `<td class="r pm sm">${tot('exch')}</td>` : ''}${P.hasPay ? `<td class="r pm sm">${tot('pay')}</td>` : ''}<td class="r pm sm">${tot('bal')}</td></tr></table>
+      <div class="sm pm" style="margin-top:4px">Balance = paid − their share${P.hasExch ? ' ± cash exchanges' : ''}${P.hasPay ? ' ± payments' : ''}.${P.hasExch ? ' Cash exchanges: + means they paid for more of the exchanged cash than they took, − means they took more cash than they paid for (it was then spent on expenses they’re credited for above).' : ''}${P.hasPay ? ' Payments: + paid back to someone, − received.' : ''}</div>` });
   }
   // categories
   const byCat = {}; spend.forEach(e => byCat[e.category] = (byCat[e.category] || 0) + homeAmt(e, t));
